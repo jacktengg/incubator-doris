@@ -108,6 +108,59 @@ public class CheckCastTest {
     }
 
     @Test
+    public void testStoredAggStateCodecCast() {
+        // SUM retains its stored value format across supported versions. Check both
+        // directions, including versions below the former version-19 gate.
+        // Type objects are enough; no table or data rows are needed.
+        for (int[] versions : new int[][] {{8, 18}, {8, 21}, {18, 21}, {19, 20}, {19, 21}, {20, 21}}) {
+            AggStateType oldSum = new AggStateType("sum", Collections.singletonList(BigIntType.INSTANCE),
+                    Collections.singletonList(true), true, versions[0]);
+            AggStateType newSum = new AggStateType("sum", Collections.singletonList(BigIntType.INSTANCE),
+                    Collections.singletonList(true), true, versions[1]);
+            Assertions.assertNotEquals(oldSum, newSum);
+            for (boolean strict : new boolean[] {false, true}) {
+                Assertions.assertTrue(CheckCast.check(oldSum, newSum, strict));
+                // SUM bytes are unchanged. The reverse cast is valid without a raw producer.
+                Assertions.assertTrue(CheckCast.check(newSum, oldSum, strict));
+                Assertions.assertFalse(CheckCast.check(oldSum,
+                        new AggStateType("max", oldSum.getSubTypes(), oldSum.getSubTypeNullables(),
+                                true, versions[1]), strict));
+                Assertions.assertFalse(CheckCast.check(oldSum,
+                        new AggStateType("sum", Collections.singletonList(DoubleType.INSTANCE),
+                                oldSum.getSubTypeNullables(), true, versions[1]), strict));
+                Assertions.assertFalse(CheckCast.check(oldSum,
+                        new AggStateType("sum", oldSum.getSubTypes(), Collections.singletonList(false),
+                                true, versions[1]), strict));
+                Assertions.assertFalse(CheckCast.check(oldSum,
+                        new AggStateType("sum", oldSum.getSubTypes(), oldSum.getSubTypeNullables(),
+                                false, versions[1]), strict));
+                // Reject an unsupported old codec or an unknown future codec.
+                Assertions.assertFalse(CheckCast.check(
+                        new AggStateType("sum", oldSum.getSubTypes(), oldSum.getSubTypeNullables(), true, 7),
+                        newSum, strict));
+                Assertions.assertFalse(CheckCast.check(oldSum,
+                        new AggStateType("sum", oldSum.getSubTypes(), oldSum.getSubTypeNullables(), true, 22), strict));
+            }
+        }
+    }
+
+    @Test
+    public void testNestedStoredStateDoesNotInheritSumCompatibility() {
+        // ANY_VALUE embeds the fixed-column frame of this nonnullable SUM state.
+        // That frame changes at version 10, although the inner SUM bytes do not.
+        // Type objects are enough to check rejection; no table or rows are needed.
+        AggStateType innerSum = new AggStateType("sum", Collections.singletonList(BigIntType.INSTANCE),
+                Collections.singletonList(false), true, 8);
+        AggStateType oldOuter = new AggStateType("any_value", Collections.singletonList(innerSum),
+                Collections.singletonList(false), true, 9);
+        AggStateType newOuter = oldOuter.withBeExecVersion(10);
+        for (boolean strict : new boolean[] {false, true}) {
+            Assertions.assertFalse(CheckCast.check(oldOuter, newOuter, strict));
+            Assertions.assertFalse(CheckCast.check(newOuter, oldOuter, strict));
+        }
+    }
+
+    @Test
     public void testTimeStampNsCastMatrix() {
         AggStateType aggStateType = new AggStateType("max",
                 Collections.singletonList(TimeStampNsType.INSTANCE),

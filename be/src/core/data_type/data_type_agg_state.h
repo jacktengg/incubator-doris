@@ -85,7 +85,10 @@ public:
         if (!other) {
             return false;
         }
-        if (_function_name != other->_function_name ||
+        // Nested ARRAY/MAP/STRUCT casts use equality to skip element conversion.
+        // A v21 Bitmap no-input marker must still be converted for a v19 element.
+        if (_be_exec_version != other->_be_exec_version ||
+            _function_name != other->_function_name ||
             _result_is_nullable != other->_result_is_nullable ||
             _sub_types.size() != other->_sub_types.size()) {
             return false;
@@ -114,6 +117,8 @@ public:
     }
 
     std::string get_function_name() const { return _function_name; }
+
+    int get_be_exec_version() const { return _be_exec_version; }
 
     PrimitiveType get_primitive_type() const override { return PrimitiveType::TYPE_AGG_STATE; }
 

@@ -47,13 +47,26 @@ public class AggStateType extends Type {
     @SerializedName(value = "resultType")
     private Type resultType;
 
+    @SerializedName(value = "beExecVersion")
+    private Integer beExecVersion;
+
     public AggStateType(String functionName, Boolean resultIsNullable, List<Type> subTypes,
             List<Boolean> subTypeNullables) {
-        this(functionName, resultIsNullable, subTypes, subTypeNullables, null);
+        this(functionName, resultIsNullable, subTypes, subTypeNullables, null, Config.be_exec_version);
     }
 
     public AggStateType(String functionName, Boolean resultIsNullable, List<Type> subTypes,
             List<Boolean> subTypeNullables, Type resultType) {
+        this(functionName, resultIsNullable, subTypes, subTypeNullables, resultType, Config.be_exec_version);
+    }
+
+    public AggStateType(String functionName, Boolean resultIsNullable, List<Type> subTypes,
+            List<Boolean> subTypeNullables, int beExecVersion) {
+        this(functionName, resultIsNullable, subTypes, subTypeNullables, null, beExecVersion);
+    }
+
+    public AggStateType(String functionName, Boolean resultIsNullable, List<Type> subTypes,
+            List<Boolean> subTypeNullables, Type resultType, int beExecVersion) {
         this.resultType = resultType;
         Objects.requireNonNull(subTypes, "subTypes should not be null");
         Objects.requireNonNull(subTypeNullables, "subTypeNullables should not be null");
@@ -65,6 +78,7 @@ public class AggStateType extends Type {
         this.subTypes = subTypes;
         this.subTypeNullables = subTypeNullables;
         this.resultIsNullable = resultIsNullable;
+        this.beExecVersion = beExecVersion;
     }
 
     /** Saved result signature, or null for legacy states without result metadata. */
@@ -86,6 +100,18 @@ public class AggStateType extends Type {
 
     public boolean getResultIsNullable() {
         return resultIsNullable;
+    }
+
+    public int getBeExecVersion() {
+        if (beExecVersion == null) {
+            // Old catalog JSON has no codec version. Keep its former version selection
+            // below 21. For example, query version 16 must still select old function codecs.
+            // An upgrade to 21 must not enable new bitmap markers for these old types.
+            return Math.min(Config.be_exec_version, Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION - 1);
+        }
+        // New types retain their creation version through replay and query planning.
+        // For example, query version 19 must not replace a stored type's version 21.
+        return beExecVersion;
     }
 
     @Override
@@ -135,19 +161,15 @@ public class AggStateType extends Type {
         signature.setSubTypes(types);
         signature.setResultIsNullable(resultIsNullable);
         signature.setFunctionName(functionName);
-        signature.setBeExecVersion(Config.be_exec_version);
+        signature.setBeExecVersion(getBeExecVersion());
         // Old catalog images omit the signature; retain that marker for the BE legacy reader.
         if (resultType != null) {
             signature.setResultType(resultType.toThrift());
         }
     }
 
-    @Override
-    public boolean equals(Object o) {
-        if (!(o instanceof AggStateType)) {
-            return false;
-        }
-        AggStateType other = (AggStateType) o;
+    /** Compare SQL aggregate signatures without selecting a storage codec. */
+    public boolean hasSameAggregateSignature(AggStateType other) {
         return Objects.equals(functionName, other.functionName)
                 && Objects.equals(resultIsNullable, other.resultIsNullable)
                 && Objects.equals(resultType, other.resultType)
@@ -156,8 +178,26 @@ public class AggStateType extends Type {
     }
 
     @Override
+    public boolean equals(Object o) {
+        if (!(o instanceof AggStateType)) {
+            return false;
+        }
+        AggStateType other = (AggStateType) o;
+        // Keep both the result signature and the codec in type identity. A cast
+        // must retain either difference when the planner converts to catalog types.
+        return getBeExecVersion() == other.getBeExecVersion()
+                && Objects.equals(functionName, other.functionName)
+                && Objects.equals(resultIsNullable, other.resultIsNullable)
+                && Objects.equals(resultType, other.resultType)
+                && subTypes.equals(other.subTypes)
+                && subTypeNullables.equals(other.subTypeNullables);
+    }
+
+    @Override
     public int hashCode() {
-        // Some nested catalog types implement structural equality without a structural hash code.
+        // Some nested catalog types have structural equality without structural hashes.
+        // A legacy codec can also depend on Config. Omit both from the hash; equal
+        // types still have equal hashes, and different types may share a hash.
         return Objects.hash(functionName, resultIsNullable, subTypeNullables);
     }
 

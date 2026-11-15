@@ -63,7 +63,8 @@ template <class FunctionType>
 AggregateFunctionPtr get_agg_state_function(const DataTypes& argument_types,
                                             DataTypePtr return_type) {
     return FunctionType::create(
-            assert_cast<const DataTypeAggState*>(argument_types[0].get())->get_nested_function(),
+            assert_cast<const DataTypeAggState*>(remove_nullable(argument_types[0]).get())
+                    ->get_nested_function(),
             argument_types, return_type);
 }
 
@@ -214,8 +215,16 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                 return Status::InternalError("Agg state Function must input 1 argument but get {}",
                                              argument_types.size());
             }
-            if (argument_types[0]->is_nullable()) {
-                return Status::InternalError("Agg state function input type must be not nullable");
+            // UNION/MERGE skip an outer SQL NULL before decoding its state payload.
+            // The logical nullable wrapper is retained for that runtime dispatch.
+            if (argument_types[0]->is_nullable() &&
+                state->be_exec_version() < USE_UNIFIED_NULLABLE_AGGREGATION_VERSION) {
+                // Old BEs reject this input. Their intermediate codec cannot retain
+                // a NULL-only partial separately from a real empty Bitmap. Keep that
+                // rejection during rolling upgrades instead of returning a wrong result.
+                return Status::NotSupported(
+                        "Outer nullable AGG_STATE input requires be_exec_version >= {}",
+                        USE_UNIFIED_NULLABLE_AGGREGATION_VERSION);
             }
             if (argument_types[0]->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
                 return Status::InternalError(
@@ -224,13 +233,16 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
             }
 
             std::string type_function_name =
-                    assert_cast<const DataTypeAggState*>(argument_types[0].get())
+                    assert_cast<const DataTypeAggState*>(remove_nullable(argument_types[0]).get())
                             ->get_function_name();
             if (type_function_name + AGG_UNION_SUFFIX == _fn.name.function_name) {
-                if (_data_type->is_nullable()) {
+                // UNION must expose a NULL-only group as SQL NULL. Its persistent
+                // nested codec may otherwise encode a real empty Bitmap.
+                if (_data_type->is_nullable() != argument_types[0]->is_nullable()) {
                     return Status::InternalError(
-                            "Union function return type must be not nullable, real={}",
-                            _data_type->get_name());
+                            "Union function return nullability must match its input: return={}, "
+                            "input={}",
+                            _data_type->get_name(), argument_types[0]->get_name());
                 }
                 if (_data_type->get_primitive_type() != PrimitiveType::TYPE_AGG_STATE) {
                     return Status::InternalError(
@@ -239,7 +251,8 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                 }
                 _function = get_agg_state_function<AggregateStateUnion>(argument_types, _data_type);
             } else if (type_function_name + AGG_MERGE_SUFFIX == _fn.name.function_name) {
-                auto type = assert_cast<const DataTypeAggState*>(argument_types[0].get())
+                auto type = assert_cast<const DataTypeAggState*>(
+                                    remove_nullable(argument_types[0]).get())
                                     ->get_nested_function()
                                     ->get_return_type();
                 if (!type->equals(*_data_type)) {

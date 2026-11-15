@@ -1087,7 +1087,8 @@ public abstract class Type {
                     nullables.add(arg.isIsNullable());
                 }
                 type = new AggStateType(signature.function_name, signature.result_is_nullable, args, nullables,
-                        signature.isSetResultType() ? fromThrift(signature.result_type) : null);
+                        signature.isSetResultType() ? fromThrift(signature.result_type) : null,
+                        signature.getBeExecVersion());
                 ++tmpNodeIdx;
                 break;
             }
@@ -1355,6 +1356,12 @@ public abstract class Type {
 
     // only use for cast to generate no op
     public static boolean matchExactType(Type type1, Type type2, boolean ignorePrecision) {
+        // AGG_STATE matchesType is broad for function binding. A codec conversion
+        // is not a no-op: for example, a version-21 Bitmap marker needs a CAST
+        // before a version-19 sink. Keep that CAST in the serialized expression.
+        if (type1.isAggStateType() && type2.isAggStateType()) {
+            return type1.equals(type2);
+        }
         // we should make type decide to match other for itself to impl matchesType instead of switch case types
         if (type1.matchesType(type2)) {
             if (type1.isAggStateType() && type2.isAggStateType()) {

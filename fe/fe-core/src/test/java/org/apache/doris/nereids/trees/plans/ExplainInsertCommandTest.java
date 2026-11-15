@@ -22,6 +22,7 @@ import org.apache.doris.catalog.AggStateType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.Config;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
@@ -29,14 +30,19 @@ import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
+import org.apache.doris.nereids.trees.expressions.functions.combinator.StateCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdfBuilder;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.commands.insert.FastInsertIntoValuesPlanner;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalUnion;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.planner.PlanFragment;
@@ -47,6 +53,10 @@ import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.stream.Collectors;
 
 public class ExplainInsertCommandTest extends TestWithFeService {
     private final NereidsParser parser = new NereidsParser();
@@ -172,6 +182,503 @@ public class ExplainInsertCommandTest extends TestWithFeService {
             }
         } finally {
             connectContext.getSessionVariable().enableAggState = enabled;
+        }
+    }
+
+    private void assertStateCodecCast(PhysicalPlan plan, int targetVersion) {
+        List<Expression> expressions = new ArrayList<>();
+        for (Plan node : plan.<Plan>collectToList(p -> true)) {
+            expressions.addAll(node.getExpressions());
+            if (node instanceof PhysicalUnion) {
+                ((PhysicalUnion) node).getConstantExprsList().forEach(expressions::addAll);
+            }
+        }
+        boolean hasCast = expressions.stream()
+                .flatMap(expr -> expr.<Cast>collectToList(Cast.class::isInstance).stream())
+                .anyMatch(cast -> cast.getDataType() instanceof org.apache.doris.nereids.types.AggStateType
+                        && ((org.apache.doris.nereids.types.AggStateType) cast.getDataType()).getBeExecVersion() == targetVersion);
+        Assertions.assertTrue(hasCast, "The plan must execute the target codec conversion");
+    }
+
+    @Test
+    public void testInsertStateUsesStoredCodecVersion() throws Exception {
+        int version = Config.be_exec_version;
+        boolean enabled = connectContext.getSessionVariable().enableAggState;
+        connectContext.getSessionVariable().enableAggState = true;
+        try {
+            Config.be_exec_version = 19;
+            createTable("create table old_state_codec (k int, "
+                    + "b agg_state<bitmap_intersect(bitmap null)> generic, "
+                    + "s agg_state<sum(bigint null)> generic) aggregate key(k) "
+                    + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            Config.be_exec_version = 21;
+            // A single row is sufficient. The Bitmap NULL needs the old codec's
+            // empty-state bytes. SUM also checks a nullable numeric state producer.
+            String row = "1, bitmap_intersect_state(cast(null as bitmap)), sum_state(nullable(cast(1 as bigint)))";
+            for (int mode = 0; mode < 3; mode++) {
+                String sql = "insert into old_state_codec "
+                        + (mode == 0 ? "select " + row : "values (" + row + ")");
+                StatementContext context = MemoTestUtils.createStatementContext(connectContext, sql);
+                LogicalPlan logical = (LogicalPlan) ((Explainable) parser.parseSingle(sql))
+                        .getExplainPlan(connectContext);
+                NereidsPlanner planner = mode == 0 ? new NereidsPlanner(context)
+                        : new FastInsertIntoValuesPlanner(context, true, mode == 2);
+                PhysicalPlan plan = planner.planWithLock(logical, PhysicalProperties.ANY);
+                assertStateCodecCast(plan, 19);
+                // Keep the source codec and an executable target-codec CAST.
+                // The BE conversion, not a relabeled slot, supplies the storage bytes.
+                List<StateCombinator> states = plan.<Plan>collectToList(node -> true).stream()
+                        .flatMap(node -> node.getExpressions().stream())
+                        .flatMap(expr -> expr.<StateCombinator>collectToList(StateCombinator.class::isInstance).stream())
+                        .collect(Collectors.toList());
+                Assertions.assertEquals(2, states.size());
+                for (StateCombinator state : states) {
+                    Assertions.assertEquals(21, ((org.apache.doris.nereids.types.AggStateType)
+                            state.getDataType()).getBeExecVersion());
+                }
+            }
+        } finally {
+            Config.be_exec_version = version;
+            connectContext.getSessionVariable().enableAggState = enabled;
+        }
+    }
+
+    @Test
+    public void testInsertStateBelowLimitUsesStoredCodecVersion() throws Exception {
+        int version = Config.be_exec_version;
+        boolean enabled = connectContext.getSessionVariable().enableAggState;
+        String disabled = String.join(",", connectContext.getSessionVariable().getDisableNereidsRuleNames());
+        try {
+            connectContext.getSessionVariable().enableAggState = true;
+            // Empty tables are enough to reproduce the planning error. Keep the scan:
+            // replacing it with an empty relation would remove the STATE producer.
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled + ",PRUNE_EMPTY_PARTITION");
+            createTable("create table state_limit_input (k int, v bigint null) duplicate key(k) "
+                    + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            for (int sinkVersion : new int[] {19, 20}) {
+                Config.be_exec_version = sinkVersion;
+                String sink = "state_limit_sink_" + sinkVersion;
+                createTable("create table " + sink + " (k int, s agg_state<sum(bigint null)> generic) "
+                        + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+                Config.be_exec_version = 21;
+                // LIMIT separates the sink cast from the scalar STATE projection.
+                // The wrappers also check that a nullable result branch stays in scope.
+                for (String expression : new String[] {"sum_state(v)", "if(k = 1, sum_state(v), null)",
+                        "case when k = 1 then sum_state(v) end",
+                        "coalesce(if(k = 1, sum_state(v), null), sum_state(v))"}) {
+                    for (String suffix : new String[] {" limit 1", " where k >= 0 order by k limit 1"}) {
+                        String sql = "insert into " + sink + " select k, " + expression
+                                + " from state_limit_input" + suffix;
+                        StatementContext context = MemoTestUtils.createStatementContext(connectContext, sql);
+                        LogicalPlan logical = (LogicalPlan) ((Explainable) parser.parseSingle(sql))
+                                .getExplainPlan(connectContext);
+                        PhysicalPlan plan = new NereidsPlanner(context).planWithLock(logical, PhysicalProperties.ANY);
+                        assertStateCodecCast(plan, sinkVersion);
+                        List<StateCombinator> producers = plan.<Plan>collectToList(node -> true).stream()
+                                .flatMap(node -> node.getExpressions().stream())
+                                .flatMap(expr -> expr.<StateCombinator>collectToList(
+                                        StateCombinator.class::isInstance).stream())
+                                .collect(Collectors.toList());
+                        Assertions.assertFalse(producers.isEmpty(), sql);
+                        // The producer keeps version 21. The output CAST above it
+                        // converts the value to the stored column's codec.
+                        for (StateCombinator producer : producers) {
+                            Assertions.assertEquals(21,
+                                    ((org.apache.doris.nereids.types.AggStateType) producer.getDataType()).getBeExecVersion(), sql);
+                        }
+                    }
+                }
+            }
+        } finally {
+            Config.be_exec_version = version;
+            connectContext.getSessionVariable().enableAggState = enabled;
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled);
+        }
+    }
+
+    @Test
+    public void testInsertCombineUsesStoredCodecVersion() throws Exception {
+        int version = Config.be_exec_version;
+        boolean enabled = connectContext.getSessionVariable().enableAggState;
+        String disabled = String.join(",", connectContext.getSessionVariable().getDisableNereidsRuleNames());
+        try {
+            connectContext.getSessionVariable().enableAggState = true;
+            // Keep the mock scan. An empty-relation rewrite would remove the producer
+            // whose version must remain unchanged below the sink CAST.
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled + ",PRUNE_EMPTY_PARTITION");
+            createTable("create table combine_codec_input (k int, v int null) duplicate key(k) "
+                    + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            Config.be_exec_version = 19;
+            createTable("create table combine_codec_sink (k int, a agg_state<avg(int null)> generic) "
+                    + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            Config.be_exec_version = 21;
+            // Empty tables are enough to check planning. ORDER BY adds a projection
+            // with the wrapper below LIMIT; the CAST still applies to its output.
+            for (String expression : new String[] {"avg_combine(v)", "if(k = 1, avg_combine(v), null)",
+                    "case when k = 1 then avg_combine(v) end",
+                    "coalesce(if(k = 1, avg_combine(v), null), if(k = 2, avg_combine(v), null))"}) {
+                for (String suffix : new String[] {"", " having k >= 0 order by k limit 1"}) {
+                    String sql = "insert into combine_codec_sink select k, " + expression + " "
+                            + "from combine_codec_input group by k" + suffix;
+                    StatementContext context = MemoTestUtils.createStatementContext(connectContext, sql);
+                    LogicalPlan logical = (LogicalPlan) ((Explainable) parser.parseSingle(sql))
+                            .getExplainPlan(connectContext);
+                    PhysicalPlan plan = new NereidsPlanner(context).planWithLock(logical, PhysicalProperties.ANY);
+                    assertStateCodecCast(plan, 19);
+                    List<CombineCombinator> producers = plan.<Plan>collectToList(node -> true).stream()
+                            .flatMap(node -> node.getExpressions().stream())
+                            .flatMap(expr -> expr.<CombineCombinator>collectToList(
+                                    CombineCombinator.class::isInstance).stream())
+                            .collect(Collectors.toList());
+                    Assertions.assertFalse(producers.isEmpty());
+                    for (CombineCombinator producer : producers) {
+                        Assertions.assertEquals(21, ((org.apache.doris.nereids.types.AggStateType) producer.getDataType()).getBeExecVersion());
+                    }
+                }
+            }
+        } finally {
+            Config.be_exec_version = version;
+            connectContext.getSessionVariable().enableAggState = enabled;
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled);
+        }
+    }
+
+    @Test
+    public void testInsertJoinedCombineUsesStoredCodecVersion() throws Exception {
+        int version = Config.be_exec_version;
+        boolean enabled = connectContext.getSessionVariable().enableAggState;
+        String disabled = String.join(",", connectContext.getSessionVariable().getDisableNereidsRuleNames());
+        try {
+            connectContext.getSessionVariable().enableAggState = true;
+            // Zero rows suffice for planning. Keep mock scans so the optimizer must
+            // resolve the real JOIN, subquery alias and COMBINE producer lineage.
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled + ",PRUNE_EMPTY_PARTITION");
+            createTable("create table joined_codec_input (k int, v bigint null) duplicate key(k) "
+                    + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            createTable("create table joined_codec_dim (k int) duplicate key(k) "
+                    + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            Config.be_exec_version = 19;
+            createTable("create table joined_codec_sink (k int, s agg_state<sum(bigint null)> generic) "
+                    + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            Config.be_exec_version = 21;
+            String aggregate = "(select k, sum_combine(v) s from joined_codec_input group by k) a";
+            // Exercise both owning children and both null-extended sides. The outer
+            // cases use a fallback because a stored AGG_STATE column is NOT NULL.
+            for (String from : new String[] {aggregate + " join joined_codec_dim d",
+                    "joined_codec_dim d left join " + aggregate,
+                    aggregate + " right join joined_codec_dim d",
+                    "joined_codec_dim d full join " + aggregate}) {
+                String source = from + " on a.k = d.k";
+                Assertions.assertEquals(2, getOutputFragment("explain insert into joined_codec_sink "
+                        + "select d.k, coalesce(a.s, sum_state(nullable(cast(7 as bigint)))) from " + source)
+                        .getOutputExprs().size());
+                // Another projection above JOIN must retain access to the producer
+                // below the subquery alias, even when ORDER BY/LIMIT stay in place.
+                Assertions.assertEquals(2, getOutputFragment("explain insert into joined_codec_sink "
+                        + "select k, coalesce(s, sum_state(nullable(cast(7 as bigint)))) from "
+                        + "(select d.k, if(d.k > 0, a.s, null) s from " + source + " order by d.k limit 1) j")
+                        .getOutputExprs().size());
+            }
+        } finally {
+            Config.be_exec_version = version;
+            connectContext.getSessionVariable().enableAggState = enabled;
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled);
+        }
+    }
+
+    @Test
+    public void testInsertUnionProducersUseStoredCodecVersion() throws Exception {
+        int version = Config.be_exec_version;
+        boolean enabled = connectContext.getSessionVariable().enableAggState;
+        String disabled = String.join(",", connectContext.getSessionVariable().getDisableNereidsRuleNames());
+        try {
+            connectContext.getSessionVariable().enableAggState = true;
+            // No rows are needed to reproduce this planning failure. Keep the scan
+            // so UNION still separates each producer from the sink's codec cast.
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled + ",PRUNE_EMPTY_PARTITION");
+            createTable("create table union_codec_input (k int, v bigint null) duplicate key(k) "
+                    + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            for (int sinkVersion : new int[] {19, 20}) {
+                Config.be_exec_version = sinkVersion;
+                String sink = "union_codec_sink_" + sinkVersion;
+                createTable("create table " + sink + " (k int, s agg_state<sum(bigint null)> generic) "
+                        + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+                Config.be_exec_version = 21;
+                for (boolean combine : new boolean[] {false, true}) {
+                    String function = combine ? "sum_combine" : "sum_state";
+                    String groupBy = combine ? " group by k" : "";
+                    // Different arguments make the branch mapping observable. Both
+                    // producers keep their source codec. The output CAST owns the target codec.
+                    String sql = "insert into " + sink + " select k, " + function
+                            + "(v) from union_codec_input" + groupBy + " union all select k, "
+                            + function + "(v + 1) from union_codec_input" + groupBy;
+                    StatementContext context = MemoTestUtils.createStatementContext(connectContext, sql);
+                    LogicalPlan logical = (LogicalPlan) ((Explainable) parser.parseSingle(sql))
+                            .getExplainPlan(connectContext);
+                    PhysicalPlan plan = new NereidsPlanner(context).planWithLock(logical, PhysicalProperties.ANY);
+                    assertStateCodecCast(plan, sinkVersion);
+                    List<Expression> producers = plan.<Plan>collectToList(node -> true).stream()
+                            .flatMap(node -> node.getExpressions().stream())
+                            .flatMap(expr -> expr.<Expression>collectToList(e -> e instanceof StateCombinator
+                                    || e instanceof CombineCombinator).stream())
+                            .collect(Collectors.toList());
+                    Assertions.assertTrue(producers.size() >= 2, sql);
+                    for (Expression producer : producers) {
+                        Assertions.assertEquals(21,
+                                ((org.apache.doris.nereids.types.AggStateType) producer.getDataType()).getBeExecVersion(), sql);
+                    }
+                }
+                // A legacy stored branch and a fresh branch first acquire a common
+                // UNION type. Writing back to the legacy sink must keep the stored
+                // branch's original bytes. Codec conversion stays at the output boundary.
+                Assertions.assertEquals(2, getOutputFragment("explain insert into " + sink
+                        + " select k, s from " + sink
+                        + " union all select k, sum_state(v) from union_codec_input").getOutputExprs().size());
+            }
+        } finally {
+            Config.be_exec_version = version;
+            connectContext.getSessionVariable().enableAggState = enabled;
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled);
+        }
+    }
+
+    @Test
+    public void testInsertVolatileUnionStateUsesStoredCodec() throws Exception {
+        int version = Config.be_exec_version;
+        boolean enabled = connectContext.getSessionVariable().enableAggState;
+        try {
+            connectContext.getSessionVariable().enableAggState = true;
+            for (int sinkVersion : new int[] {19, 20}) {
+                Config.be_exec_version = sinkVersion;
+                String sink = "volatile_union_sink_" + sinkVersion;
+                createTable("create table " + sink + " (k int not null, "
+                        + "s agg_state<avg(double not null)> generic) aggregate key(k) "
+                        + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
+                Config.be_exec_version = 21;
+                // Two SELECT branches reproduce the failure without a source table.
+                // Both producers retain version 21. CAST supplies the target codec.
+                String sql = "insert into " + sink + " select 1, avg_state(random()) "
+                        + "union all select 2, avg_state(random())";
+                StatementContext context = MemoTestUtils.createStatementContext(connectContext, sql);
+                LogicalPlan logical = (LogicalPlan) ((Explainable) parser.parseSingle(sql))
+                        .getExplainPlan(connectContext);
+                PhysicalPlan plan = new NereidsPlanner(context).planWithLock(logical, PhysicalProperties.ANY);
+                assertStateCodecCast(plan, sinkVersion);
+                // Physical UNION keeps constant rows outside getExpressions().
+                // Include them so both SELECT producers are checked after pruning.
+                List<Expression> expressions = new ArrayList<>();
+                for (Plan node : plan.<Plan>collectToList(p -> true)) {
+                    expressions.addAll(node.getExpressions());
+                    if (node instanceof PhysicalUnion) {
+                        ((PhysicalUnion) node).getConstantExprsList().forEach(expressions::addAll);
+                    }
+                }
+                List<Expression> producers = expressions.stream()
+                        .flatMap(expr -> expr.<Expression>collectToList(e -> e instanceof StateCombinator).stream())
+                        .collect(Collectors.toList());
+                Assertions.assertEquals(2, producers.size());
+                for (Expression producer : producers) {
+                    Assertions.assertEquals(21,
+                            ((org.apache.doris.nereids.types.AggStateType) producer.getDataType()).getBeExecVersion());
+                }
+            }
+        } finally {
+            Config.be_exec_version = version;
+            connectContext.getSessionVariable().enableAggState = enabled;
+        }
+    }
+
+    @Test
+    public void testInsertCteStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("cte");
+    }
+
+    @Test
+    public void testInsertMaterializedCteStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("cte_materialized");
+    }
+
+    @Test
+    public void testInsertDistinctStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("distinct");
+    }
+
+    @Test
+    public void testInsertLegacyUnionStateUsesCompatibleSinkCodec() throws Exception {
+        checkReviewCodecInsert("union");
+    }
+
+    @Test
+    public void testInsertGenerateStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("generate");
+    }
+
+    @Test
+    public void testInsertApplyStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("apply");
+    }
+
+    @Test
+    public void testInsertUnionDistinctStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("union_distinct");
+    }
+
+    @Test
+    public void testInsertUnionAggregateStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("union_aggregate");
+    }
+
+    @Test
+    public void testInsertScalarResultStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("scalar_result");
+    }
+
+    @Test
+    public void testInsertCorrelatedScalarStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("scalar_correlated");
+    }
+
+    @Test
+    public void testInsertGroupingSetsStateUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("grouping_sets");
+    }
+
+    @Test
+    public void testInsertIntersectUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("intersect");
+    }
+
+    @Test
+    public void testInsertExceptUsesStoredCodec() throws Exception {
+        checkReviewCodecInsert("except");
+    }
+
+    private void checkReviewCodecInsert(String shape) throws Exception {
+        int version = Config.be_exec_version;
+        boolean enabled = connectContext.getSessionVariable().enableAggState;
+        String disabled = String.join(",", connectContext.getSessionVariable().getDisableNereidsRuleNames());
+        try {
+            connectContext.getSessionVariable().enableAggState = true;
+            // No data is needed for these planning failures. Retain the mock scans
+            // so each producer or stored slot still crosses the reported boundary.
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled + ",PRUNE_EMPTY_PARTITION");
+            String source = "review_codec_source_" + shape;
+            String sink = "review_codec_sink_" + shape;
+            createTable("create table " + source + " (k int, v bigint null) duplicate key(k) "
+                    + "distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            Config.be_exec_version = shape.equals("cte") || shape.equals("distinct") || shape.equals("union") ? 19 : 20;
+            String stored = "review_codec_stored_" + shape;
+            if (shape.equals("union")) {
+                createTable("create table " + stored + " (k int, s agg_state<sum(bigint null)> generic) "
+                        + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+                Config.be_exec_version = 20;
+            }
+            createTable("create table " + sink + " (k int, s agg_state<sum(bigint null)> generic) "
+                    + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            Config.be_exec_version = 21;
+            String sql;
+            if (shape.equals("cte")) {
+                sql = "with c as (select k, sum_state(v) s from " + source + ") insert into "
+                        + sink + " select k, s from c";
+            } else if (shape.equals("cte_materialized")) {
+                // Two consumers keep the CTE materialized. A codec cast must not
+                // require early CTE inlining or move the producer out of its scope.
+                sql = "with c as (select k, sum_state(v) s from " + source + ") insert into "
+                        + sink + " select a.k, a.s from c a join c b on a.k = b.k";
+            } else if (shape.equals("distinct")) {
+                sql = "insert into " + sink + " select distinct k, sum_state(v) from " + source;
+            } else if (shape.equals("generate")) {
+                // Generate copies the child state to both output rows. Convert
+                // the output without removing the generator or changing its input.
+                sql = "insert into " + sink + " select q.k, q.s from (select k, sum_state(v) s from "
+                        + source + ") q lateral view explode_split('a,b', ',') lv as x";
+            } else if (shape.equals("apply")) {
+                // The scalar filter introduces Apply before codec validation. Reuse
+                // the empty mock source as the dimension; only planning is tested.
+                sql = "insert into " + sink + " select q.k, q.s from (select k, sum_combine(v) s from "
+                        + source + " group by k) q where q.k < (select max(k) from " + source + ")";
+            } else if (shape.equals("union_distinct")) {
+                sql = "insert into " + sink + " select k, sum_state(v) from " + source
+                        + " union select k, sum_state(v + 1) from " + source;
+            } else if (shape.equals("intersect") || shape.equals("except")) {
+                // Validation runs before set-operation optimization. Both raw
+                // producers are legal, even though their current output codec is 21.
+                sql = "insert into " + sink + " select k, sum_state(v) from " + source
+                        + " " + shape + " select k, sum_state(v + 1) from " + source;
+            } else if (shape.equals("union_aggregate")) {
+                sql = "insert into " + sink + " select k, sum_union(sum_state(v)) from " + source + " group by k";
+            } else if (shape.equals("scalar_result")) {
+                sql = "insert into " + sink + " select d.k, coalesce((select sum_state(v) from " + source
+                        + " limit 1), sum_state(nullable(cast(0 as bigint)))) from " + source + " d";
+            } else if (shape.equals("scalar_correlated")) {
+                // Analysis adds COUNT and ANY_VALUE to enforce the scalar row count.
+                sql = "insert into " + sink + " select d.k, coalesce((select sum_state(i.v) from " + source
+                        + " i where i.k = d.k), sum_state(nullable(cast(0 as bigint)))) from " + source + " d";
+            } else if (shape.equals("grouping_sets")) {
+                sql = "insert into " + sink + " select grouping(s), coalesce(s, sum_state(nullable(cast(7 as bigint))))"
+                        + " from (select sum_state(v) s from " + source + ") q group by grouping sets ((s), ())";
+            } else {
+                sql = "insert into " + sink + " select k, s from " + stored
+                        + " union all select k, sum_state(v) from " + source;
+            }
+            Assertions.assertEquals(2, getOutputFragment("explain " + sql).getOutputExprs().size());
+        } finally {
+            Config.be_exec_version = version;
+            connectContext.getSessionVariable().enableAggState = enabled;
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled);
+        }
+    }
+
+    @Test
+    public void testInsertStoredStateIntoNewCodec() throws Exception {
+        int version = Config.be_exec_version;
+        boolean enabled = connectContext.getSessionVariable().enableAggState;
+        String disabled = String.join(",", connectContext.getSessionVariable().getDisableNereidsRuleNames());
+        try {
+            connectContext.getSessionVariable().enableAggState = true;
+            // Mock tables have no rowsets. Keep the scan so the plan still contains
+            // the stored slot and its version cast, rather than an empty relation.
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled + ",PRUNE_EMPTY_PARTITION");
+            Config.be_exec_version = 19;
+            createTable("create table copy_state_old (k int, s agg_state<sum(bigint null)> generic) "
+                    + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            Config.be_exec_version = 21;
+            createTable("create table copy_state_new (k int, s agg_state<sum(bigint null)> generic) "
+                    + "aggregate key(k) distributed by hash(k) buckets 1 properties('replication_num'='1')");
+            for (String source : new String[] {"select k, s from copy_state_old",
+                    "select k, sum_union(s) from copy_state_old group by k"}) {
+                String sql = "insert into copy_state_new " + source;
+                StatementContext context = MemoTestUtils.createStatementContext(connectContext, sql);
+                LogicalPlan logical = (LogicalPlan) ((Explainable) parser.parseSingle(sql))
+                        .getExplainPlan(connectContext);
+                PhysicalPlan plan = new NereidsPlanner(context).planWithLock(logical, PhysicalProperties.ANY);
+                List<Cast> casts = plan.<Plan>collectToList(node -> true).stream()
+                        .flatMap(node -> node.getExpressions().stream())
+                        .flatMap(expr -> expr.<Cast>collectToList(Cast.class::isInstance).stream())
+                        .filter(cast -> cast.getDataType() instanceof org.apache.doris.nereids.types.AggStateType)
+                        .collect(Collectors.toList());
+                Assertions.assertEquals(1, casts.size());
+                Cast cast = casts.get(0);
+                Assertions.assertInstanceOf(SlotReference.class, cast.child());
+                // The source keeps its stored codec. The sink cast has the new type.
+                Assertions.assertEquals(19, ((org.apache.doris.nereids.types.AggStateType) cast.child().getDataType()).getBeExecVersion());
+                Assertions.assertEquals(21, ((org.apache.doris.nereids.types.AggStateType) cast.getDataType()).getBeExecVersion());
+            }
+            // The BE can share SUM storage in either direction. These casts stay
+            // above LIMIT and UNION; planning does not need a raw STATE producer.
+            for (String expression : new String[] {"s", "coalesce(s, s)"}) {
+                Assertions.assertEquals(2, getOutputFragment("explain insert into copy_state_old select k, "
+                        + expression + " from copy_state_new limit 1").getOutputExprs().size());
+            }
+            for (String expression : new String[] {"s", "sum_state(nullable(cast(k as bigint)))"}) {
+                Assertions.assertEquals(2, getOutputFragment("explain insert into copy_state_old select k, s "
+                        + "from copy_state_new union all select k, " + expression
+                        + " from copy_state_new").getOutputExprs().size());
+            }
+        } finally {
+            Config.be_exec_version = version;
+            connectContext.getSessionVariable().enableAggState = enabled;
+            connectContext.getSessionVariable().setDisableNereidsRules(disabled);
         }
     }
 

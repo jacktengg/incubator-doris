@@ -260,6 +260,15 @@ public:
     using ColVecType = ColumnBitmap;
     using ColVecResult = ColumnBitmap;
 
+    // INTERSECT must distinguish no input from a real empty bitmap. For example,
+    // {1} intersect no input stays {1}, but {1} intersect an empty bitmap is empty.
+    // The Bitmap payload does not store is_first. Its byte encoding starts with a
+    // nonzero length-of-varint byte, so the nullable wrapper can reserve [0] for no
+    // input. A real empty bitmap keeps [1, 1, 0]. UNION and XOR use an empty bitmap
+    // as their merge identity and do not need this marker.
+    static constexpr bool needs_empty_input_state_marker =
+            std::is_same_v<Op, AggregateFunctionBitmapIntersectOp>;
+
     String get_name() const override { return Op::name; }
 
     AggregateFunctionBitmapOp(const DataTypes& argument_types_)

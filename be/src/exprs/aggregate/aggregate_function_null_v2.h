@@ -62,27 +62,64 @@ protected:
         init_null_count(place, is_window_function);
     }
 
+    // The nested function declares whether zero valid input rows need a distinct marker.
+    // Its valid byte payloads must start with a nonzero byte, because [0] is reserved.
+    // BITMAP_INTERSECT omits its initialization flag from the nested Bitmap payload.
+    // Thus, no input and one empty bitmap would otherwise have the same payload.
+    // For example, merging {1} with no input keeps {1}; merging it with an empty
+    // bitmap produces an empty result. The version-21 format uses [0] for no input.
+    // A real empty bitmap keeps its nested encoding [1, 1, 0].
+    // Nullable results already use the standard validity byte before the payload.
+    // This wrapper needs the special marker only for non-nullable results. Functions
+    // that do not declare this requirement also leave this flag false.
+    static constexpr bool needs_empty_input_state_marker = [] {
+        if constexpr (requires { NestFunction::needs_empty_input_state_marker; }) {
+            return !result_is_nullable && NestFunction::needs_empty_input_state_marker;
+        }
+        return false;
+    }();
+
+    // A nullable result needs a flag to produce SQL NULL. INTERSECT also needs one:
+    // no input must preserve {1}, but an input with an empty bitmap must remove {1}.
+    // Other non-nullable results use the nested empty state and need no prefix.
+    static constexpr bool needs_state_flag = result_is_nullable || needs_empty_input_state_marker;
+
+    // Internal flags: 0 means no valid input; 1 means valid input, including an empty
+    // bitmap. This third value records a decoded [0] marker. It keeps that marker
+    // through old-schema compaction. The internal value 2 is never written to the wire.
+    static constexpr char EMPTY_INPUT_FROM_MARKER = 2;
+
     static void init_flag(AggregateDataPtr __restrict place) noexcept {
-        if constexpr (result_is_nullable) {
+        if constexpr (needs_state_flag) {
             place[0] = false;
         }
     }
 
     static void set_flag(AggregateDataPtr __restrict place) noexcept {
-        if constexpr (result_is_nullable) {
+        if constexpr (needs_state_flag) {
             place[0] = true;
         }
     }
 
     static bool get_flag(ConstAggregateDataPtr __restrict place) noexcept {
-        if constexpr (result_is_nullable) {
+        if constexpr (needs_state_flag) {
             return place[0] == 1;
         }
         return true;
     }
 
     // Read only the validity header. A NULL partial must not replace a valid destination.
+    // Preserve a decoded empty Bitmap marker so old-schema compaction can write it again.
     bool read_legacy_state_header(AggregateDataPtr place, BufferReadable& buf) const {
+        if constexpr (needs_empty_input_state_marker) {
+            if (*buf.data() == 0) {
+                buf.add_offset(1);
+                if (!get_flag(place)) {
+                    place[0] = EMPTY_INPUT_FROM_MARKER;
+                }
+                return false;
+            }
+        }
         bool flag = true;
         if constexpr (result_is_nullable) {
             buf.read_binary(flag);
@@ -146,6 +183,10 @@ public:
             } else {
                 prefix_size = nested_function->align_of_data();
             }
+        } else if constexpr (needs_empty_input_state_marker) {
+            // BITMAP_INTERSECT returns a non-NULL empty bitmap for no input, but its
+            // empty partial must still be distinguishable from an actual empty bitmap.
+            prefix_size = nested_function->align_of_data();
         } else {
             prefix_size = 0;
         }
@@ -154,8 +195,16 @@ public:
         AggregateFunctionNullBaseInlineV2::set_version(be_exec_version);
     }
 
+    bool needs_nullable_serialized_column() const {
+        // Ordinary non-nullable results use the nested empty state for NULL input.
+        // INTERSECT needs a separate mark: no input preserves {1}, but an empty bitmap
+        // removes {1}. Older execution versions keep their published native column type.
+        return result_is_nullable || (needs_empty_input_state_marker &&
+                                      this->version >= USE_UNIFIED_NULLABLE_AGGREGATION_VERSION);
+    }
+
     MutableColumnPtr create_serialize_column() const override {
-        if constexpr (result_is_nullable) {
+        if (needs_nullable_serialized_column()) {
             return ColumnNullable::create(nested_function->create_serialize_column(),
                                           ColumnUInt8::create());
         }
@@ -163,7 +212,7 @@ public:
     }
 
     DataTypePtr get_serialized_type() const override {
-        if constexpr (result_is_nullable) {
+        if (needs_nullable_serialized_column()) {
             return make_nullable(nested_function->get_serialized_type());
         }
         return nested_function->get_serialized_type();
@@ -237,15 +286,34 @@ public:
         if (get_flag(rhs)) {
             set_flag(place);
             nested_function->merge(nested_place(place), nested_place(rhs), arena);
+        } else if constexpr (needs_empty_input_state_marker) {
+            // Keep a decoded no-input marker through compaction of a version-19 column.
+            // A valid destination, including a real empty bitmap, must stay valid.
+            if (rhs[0] == EMPTY_INPUT_FROM_MARKER && !get_flag(place)) {
+                place[0] = EMPTY_INPUT_FROM_MARKER;
+            }
         }
     }
 
     void serialize(ConstAggregateDataPtr __restrict place, BufferWritable& buf) const override {
         const bool flag = get_flag(place);
+        if constexpr (needs_empty_input_state_marker) {
+            // Preserve a decoded [0] even when the column's type version is 19. Replacing
+            // it with an empty bitmap would make a later intersection with {1} empty.
+            // A fresh empty state can use [0] only in version 21 or later; old peers need
+            // the legacy bitmap payload. A decoded marker is never a valid state (flag 1).
+            if (place[0] == EMPTY_INPUT_FROM_MARKER ||
+                (!flag && this->version >= USE_UNIFIED_NULLABLE_AGGREGATION_VERSION)) {
+                // Valid Bitmap payloads start with a length byte in [1,9]. Thus [0]
+                // means no input, while [1,1,0] still means a real empty bitmap.
+                buf.write_char(0);
+                return;
+            }
+        }
         if constexpr (result_is_nullable) {
             buf.write_binary(flag);
         }
-        if (flag) {
+        if (flag || !result_is_nullable) {
             nested_function->serialize(nested_place(place), buf);
         }
     }
@@ -269,7 +337,7 @@ public:
 
     void serialize_to_column(const std::vector<AggregateDataPtr>& places, size_t offset,
                              MutableColumnPtr& dst, const size_t num_rows) const override {
-        if constexpr (result_is_nullable) {
+        if (needs_nullable_serialized_column()) {
             auto& nullable_col = assert_cast<ColumnNullable&>(*dst);
             auto& nested_col = nullable_col.get_nested_column();
             auto& null_map = nullable_col.get_null_map_data();
@@ -341,7 +409,7 @@ protected:
         record_streaming_null_inputs(null_map, num_rows);
         MutableColumnPtr nested_dst;
         ColumnNullable* nullable_dst = nullptr;
-        if constexpr (result_is_nullable) {
+        if (needs_nullable_serialized_column()) {
             nullable_dst = &assert_cast<ColumnNullable&>(*dst);
             nested_dst = nullable_dst->get_nested_column().assert_mutable();
             auto& dst_null_map = nullable_dst->get_null_map_data();
@@ -350,7 +418,7 @@ protected:
             nested_dst = std::move(dst);
         }
         DEFER({
-            if constexpr (!result_is_nullable) {
+            if (!needs_nullable_serialized_column()) {
                 dst = std::move(nested_dst);
             }
         });
@@ -379,7 +447,7 @@ protected:
         Arena row_arena;
         AggregateDataPtr place = nullptr;
         for (size_t row = 0; row < num_rows; ++row) {
-            if constexpr (result_is_nullable) {
+            if (needs_nullable_serialized_column()) {
                 if (null_map[row] && this->version >= USE_UNIFIED_NULLABLE_AGGREGATION_VERSION) {
                     nested_dst->insert_default();
                     continue;
@@ -403,7 +471,7 @@ protected:
 public:
     void serialize_without_key_to_column(ConstAggregateDataPtr __restrict place,
                                          IColumn& to) const override {
-        if constexpr (result_is_nullable) {
+        if (needs_nullable_serialized_column()) {
             auto& nullable_col = assert_cast<ColumnNullable&>(to);
             auto& nested_col = nullable_col.get_nested_column();
             auto& null_map = nullable_col.get_null_map_data();
@@ -484,8 +552,8 @@ private:
                                size_t num_rows) const {
         const auto& nested_column = nullable.get_nested_column();
         const auto& null_map = nullable.get_null_map_data();
-        // A NULL partial can have an unreadable nested payload. Skip it before
-        // invoking the nested reader, including when all destinations are skipped.
+        // Merging an empty bitmap is not equivalent to ignoring a NULL-only partial:
+        // INTERSECT({1,2}, empty) loses the intersection. Never pass such rows to nested.
         DorisVector<AggregateDataPtr> valid_places(num_rows, nullptr);
         bool has_selected = false;
         for (size_t i = 0; i < num_rows; ++i) {
@@ -513,7 +581,7 @@ private:
         if (num_rows == 0) {
             return;
         }
-        if constexpr (result_is_nullable) {
+        if (needs_nullable_serialized_column()) {
             const auto& nullable = assert_cast<const ColumnNullable&>(*column);
             const auto& nested_column = nullable.get_nested_column();
             if (merge_nullable_serialized<selected>(places, offset, rhs, nullable, arena,
@@ -548,7 +616,7 @@ public:
     void deserialize_from_column_row(AggregateDataPtr __restrict place, const IColumn& column,
                                      size_t row, Arena& arena) const override {
         DCHECK_LT(row, column.size());
-        if constexpr (result_is_nullable) {
+        if (needs_nullable_serialized_column()) {
             const auto& nullable_col = assert_cast<const ColumnNullable&>(column);
             if (!nullable_col.is_null_at(row)) {
                 set_flag(place);
@@ -567,7 +635,7 @@ public:
         DCHECK(end <= column.size() && begin <= end)
                 << ", begin:" << begin << ", end:" << end << ", column.size():" << column.size();
 
-        if constexpr (result_is_nullable) {
+        if (needs_nullable_serialized_column()) {
             const auto& nullable_col = assert_cast<const ColumnNullable&>(column);
             const auto& nested_col = nullable_col.get_nested_column();
             const auto& null_map = nullable_col.get_null_map_data();

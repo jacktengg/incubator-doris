@@ -17,6 +17,7 @@
 
 package org.apache.doris.analysis;
 
+import org.apache.doris.catalog.AggStateType;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Function.NullableMode;
 import org.apache.doris.catalog.StructField;
@@ -270,6 +271,40 @@ public class ExprToThriftBehaviorTest {
         // noOp=true means the cast node is skipped; only the child node appears
         Assertions.assertEquals(1, nodes.size());
         Assertions.assertEquals(TExprNodeType.INT_LITERAL, nodes.get(0).node_type);
+    }
+
+    @Test
+    public void testAggStateCodecCastReachesBackend() {
+        // One typed slot needs no input rows. Check the serialized expression,
+        // because a CAST can exist in EXPLAIN but be removed as a catalog no-op.
+        for (int sourceVersion : List.of(19, 20, 21)) {
+            AggStateType source = new AggStateType("bitmap_intersect", false,
+                    List.of(Type.BITMAP), List.of(true), sourceVersion);
+            for (int targetVersion : List.of(19, 20, 21)) {
+                AggStateType target = new AggStateType("bitmap_intersect", false,
+                        List.of(Type.BITMAP), List.of(true), targetVersion);
+                for (boolean nullable : List.of(false, true)) {
+                    CastExpr cast = new CastExpr(target, new SlotRef(source, nullable), nullable);
+                    List<TExprNode> nodes = ExprToThriftVisitor.treeToThrift(cast).getNodes();
+                    if (sourceVersion == targetVersion) {
+                        Assertions.assertTrue(cast.isNoOp());
+                        Assertions.assertEquals(1, nodes.size());
+                        Assertions.assertEquals(TExprNodeType.SLOT_REF, nodes.get(0).node_type);
+                    } else {
+                        Assertions.assertFalse(cast.isNoOp());
+                        Assertions.assertEquals(2, nodes.size());
+                        Assertions.assertEquals(TExprNodeType.CAST_EXPR, nodes.get(0).node_type);
+                        // Nested signatures carry the codec, including inside ARRAY or MAP.
+                        // The obsolete top-level field is not written by this serializer.
+                        Assertions.assertEquals(targetVersion,
+                                nodes.get(0).type.getTypes().get(0).getAggState().getBeExecVersion());
+                        Assertions.assertEquals(sourceVersion,
+                                nodes.get(1).type.getTypes().get(0).getAggState().getBeExecVersion());
+                    }
+                    Assertions.assertEquals(nullable, cast.isNullable());
+                }
+            }
+        }
     }
 
     @Test

@@ -28,7 +28,6 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.DataType;
-import org.apache.doris.nereids.util.MoreFieldsThread;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
 import com.google.common.collect.ImmutableList;
@@ -36,7 +35,7 @@ import com.google.common.collect.ImmutableList;
 import java.util.List;
 
 /**
- * Follow legacy planner cast agg_state combinator's children if we need cast it to another agg_state type when insert
+ * Rebuild raw STATE inputs when the target layout has no supported stored-state conversion.
  */
 public class ConvertAggStateCast implements ExpressionPatternRuleFactory {
 
@@ -60,6 +59,13 @@ public class ConvertAggStateCast implements ExpressionPatternRuleFactory {
             while (child instanceof Alias) {
                 child = ((Alias) child).child();
             }
+            // A supported stored-state cast belongs at this expression boundary. The BE shares
+            // compatible columns or converts the Bitmap no-input marker. Do not move
+            // it into IF, COMBINE, or another producer. For example, casting the
+            // result of an intersection must not change its inputs before the merge.
+            if (((AggStateType) targetType).canCastStoredStateFrom((AggStateType) originalType)) {
+                return cast;
+            }
             if (child instanceof StateCombinator) {
                 AggStateType target = (AggStateType) targetType;
                 ImmutableList.Builder<Expression> newChildren = ImmutableList.builderWithExpectedSize(child.arity());
@@ -75,10 +81,12 @@ public class ConvertAggStateCast implements ExpressionPatternRuleFactory {
                     }
                     newChildren.add(newChild);
                 }
-                // An explicit state cast changes the serialized layout, unlike ordinary rewrites.
+                // Raw inputs can also produce an older supported codec when no
+                // stored-byte conversion is available for this signature. Rebuild
+                // only a direct STATE; stored slots and COMBINE retain their CAST.
+                // Argument changes, such as AVG(INT) to AVG(DOUBLE), also need raw inputs.
                 StateCombinator state = (StateCombinator) child;
-                child = MoreFieldsThread.keepFunctionSignature(false,
-                        () -> state.withChildren(newChildren.build()));
+                child = state.withChildrenAndBeExecVersion(newChildren.build(), target.getBeExecVersion());
                 return cast.withChildren(ImmutableList.of(child));
             }
         }

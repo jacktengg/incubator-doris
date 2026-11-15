@@ -19,12 +19,15 @@ package org.apache.doris.nereids.types;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.Config;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.LegacyAggStateResultTypeResolver;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -74,6 +77,7 @@ public class AggStateType extends DataType {
     private final DataType resultType;
     // Legacy columns omit the result type in their catalog and wire representations.
     private final boolean resultTypeInferredFromLegacy;
+    private final int beExecVersion;
 
     /**
      * Constructor for AggStateType
@@ -84,18 +88,29 @@ public class AggStateType extends DataType {
      */
     public AggStateType(String functionName, List<DataType> subTypes,
             List<Boolean> subTypeNullables, boolean returnNullable) {
-        this(functionName, subTypes, subTypeNullables, returnNullable, null);
+        this(functionName, subTypes, subTypeNullables, returnNullable, null, getCurrentBeExecVersion());
     }
 
     /** Constructor retaining the producer's result signature. */
     public AggStateType(String functionName, List<DataType> subTypes,
             List<Boolean> subTypeNullables, boolean returnNullable, DataType resultType) {
-        this(functionName, subTypes, subTypeNullables, returnNullable, resultType, false);
+        this(functionName, subTypes, subTypeNullables, returnNullable, resultType, getCurrentBeExecVersion());
+    }
+
+    /** Preserve the codec version when reconstructing a stored state type. */
+    public AggStateType(String functionName, List<DataType> subTypes,
+            List<Boolean> subTypeNullables, boolean returnNullable, int beExecVersion) {
+        this(functionName, subTypes, subTypeNullables, returnNullable, null, beExecVersion);
+    }
+
+    public AggStateType(String functionName, List<DataType> subTypes,
+            List<Boolean> subTypeNullables, boolean returnNullable, DataType resultType, int beExecVersion) {
+        this(functionName, subTypes, subTypeNullables, returnNullable, resultType, false, beExecVersion);
     }
 
     private AggStateType(String functionName, List<DataType> subTypes, List<Boolean> subTypeNullables,
             boolean returnNullable, DataType resultType,
-            boolean resultTypeInferredFromLegacy) {
+            boolean resultTypeInferredFromLegacy, int beExecVersion) {
         this.resultType = resultType;
         this.resultTypeInferredFromLegacy = resultTypeInferredFromLegacy;
         // be only supports lowercase function names
@@ -108,9 +123,10 @@ public class AggStateType extends DataType {
         Preconditions.checkState(subTypes.size() == subTypeNullables.size(),
                 "AggStateType' subTypes.size()!=subTypeNullables.size()");
         this.returnNullable = returnNullable;
+        this.beExecVersion = beExecVersion;
     }
 
-    /** Record a declaration without binding functions or consulting the session in the parser. */
+    /** Record a declaration without binding functions. Resolve its result signature during analysis. */
     public static AggStateType declaration(String name, List<DataType> inputs,
             List<Boolean> nullables, boolean returnNullable) {
         return new AggStateType(name, inputs, nullables, returnNullable);
@@ -130,7 +146,7 @@ public class AggStateType extends DataType {
         return new AggStateType(functionName,
                 nested.children().stream().map(Expression::getDataType).collect(Collectors.toList()),
                 nested.children().stream().map(Expression::nullable).collect(Collectors.toList()),
-                returnNullable, nested.getDataType());
+                returnNullable, nested.getDataType(), beExecVersion);
     }
 
     static AggStateType fromCatalogAggState(org.apache.doris.catalog.AggStateType catalogType) {
@@ -138,13 +154,14 @@ public class AggStateType extends DataType {
                 .collect(Collectors.toList());
         if (catalogType.getResultType() != null) {
             return new AggStateType(catalogType.getFunctionName(), inputs, catalogType.getSubTypeNullables(),
-                    catalogType.getResultIsNullable(), fromCatalogType(catalogType.getResultType()));
+                    catalogType.getResultIsNullable(), fromCatalogType(catalogType.getResultType()),
+                    catalogType.getBeExecVersion());
         }
         AggStateType legacy = new AggStateType(catalogType.getFunctionName(), inputs,
-                catalogType.getSubTypeNullables(), catalogType.getResultIsNullable());
+                catalogType.getSubTypeNullables(), catalogType.getResultIsNullable(), catalogType.getBeExecVersion());
         DataType inferred = legacy.getResultType(legacy.bindNestedAggregate(inputs));
         return new AggStateType(legacy.functionName, inputs, legacy.subTypeNullables, legacy.returnNullable,
-                inferred, true);
+                inferred, true, catalogType.getBeExecVersion());
     }
 
     private AggregateFunction bindNestedAggregate(List<DataType> argumentTypes) {
@@ -175,6 +192,20 @@ public class AggStateType extends DataType {
         return nested.getDataType();
     }
 
+    /** Select the codec for a new type from the current statement's execution version. */
+    public static int getCurrentBeExecVersion() {
+        ConnectContext context = ConnectContext.get();
+        StatementContext statement = context == null ? null : context.getStatementContext();
+        if (statement != null && statement.hasBeExecVersion()) {
+            // ADMIN can change Config after query options are fixed. For example,
+            // a statement pinned to 21 must not create version-20 Bitmap states.
+            return statement.getBeExecVersion();
+        }
+        // Parsing can precede query planning. Offline planning and commands without
+        // a query also have no pinned version. Do not pin a statement from a type constructor.
+        return Config.be_exec_version;
+    }
+
     public List<DataType> getSubTypes() {
         return subTypes;
     }
@@ -187,11 +218,126 @@ public class AggStateType extends DataType {
         return functionName;
     }
 
+    public int getBeExecVersion() {
+        return beExecVersion;
+    }
+
+    /** Keep the aggregate signature when choosing a producer's output codec. */
+    public AggStateType withBeExecVersion(int version) {
+        return new AggStateType(functionName, subTypes, subTypeNullables, returnNullable,
+                resultType, resultTypeInferredFromLegacy, version);
+    }
+
+    /** Compare the aggregate signature, without asserting that its state bytes are compatible. */
+    public boolean hasSameAggregateSignature(AggStateType other) {
+        return functionName.equals(other.functionName)
+                && subTypes.equals(other.subTypes)
+                && subTypeNullables.equals(other.subTypeNullables)
+                && returnNullable == other.returnNullable
+                && Objects.equals(resultType, other.resultType);
+    }
+
+    /**
+     * Select a common stored type for UNION and conditional expressions.
+     * Use the same codec contract as explicit CAST, but never select an older version.
+     * Do not select the older type: its Bitmap cast can discard the no-input distinction.
+     * Use canCastStoredStateFrom for an explicit conversion to a sink type.
+     */
+    public boolean canUpgradeStoredStateFrom(AggStateType source) {
+        // Equal outer versions can still contain different nested state versions.
+        // For example, ANY_VALUE@21 can contain SUM@20 or SUM@21.
+        return canReadStoredStateFrom(source, true, false);
+    }
+
+    /**
+     * Convert a stored state between the known storage codecs, without changing its signature.
+     * The BE reuses byte-compatible columns. For nullable BITMAP_INTERSECT, a cast from
+     * version 21 to 19 or 20 converts the no-input marker to the legacy empty Bitmap.
+     * That conversion uses the target codec's merge behavior. It is not a byte-only relabel.
+     * Keep version-aware identity so the planner retains this CAST at the output boundary.
+     */
+    public boolean canCastStoredStateFrom(AggStateType source) {
+        return canReadStoredStateFrom(source, false, true);
+    }
+
+    private boolean canReadStoredStateFrom(AggStateType source, boolean upgradeOnly,
+            boolean allowBitmapMarkerConversion) {
+        // SUM stores its numeric result without a versioned frame. Nullable SUM
+        // adds the same validity byte in versions 8 through 21. For example, a
+        // stored SUM(BIGINT NULL) at version 18 can be read at 21 and copied back.
+        // Keep the proven 19..21 range for other functions. Some complex states
+        // embed column frames: ANY_VALUE over a nonnullable SUM state embeds a
+        // FixedLengthObject frame, which changes at version 10. Do not infer its
+        // compatibility from SUM's bytes or from equal aggregate signatures.
+        int minimumVersion = functionName.equals("sum") ? 8 : 19;
+        if (source.beExecVersion < minimumVersion || beExecVersion < minimumVersion
+                || source.beExecVersion > Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
+                || beExecVersion > Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
+                || (upgradeOnly && source.beExecVersion > beExecVersion)
+                || !functionName.equals(source.functionName) || returnNullable != source.returnNullable
+                || !subTypeNullables.equals(source.subTypeNullables) || subTypes.size() != source.subTypes.size()) {
+            return false;
+        }
+        // The BE can rewrite a top-level Bitmap marker, but cannot find it inside
+        // an opaque aggregate payload. Reject that nested downgrade. For example,
+        // ANY_VALUE<BITMAP_INTERSECT@21> cannot be relabeled with an inner codec 20.
+        if (!allowBitmapMarkerConversion && functionName.equals("bitmap_intersect")
+                && subTypeNullables.contains(true)
+                && source.beExecVersion >= Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION
+                && beExecVersion < Config.UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION) {
+            return false;
+        }
+        for (int i = 0; i < subTypes.size(); ++i) {
+            if (!canReuseNestedType(subTypes.get(i), source.subTypes.get(i), upgradeOnly)) {
+                return false;
+            }
+        }
+        return canReuseNestedType(resultType, source.resultType, upgradeOnly);
+    }
+
+    /** Compare embedded layouts. A metadata change must not require a payload conversion. */
+    private static boolean canReuseNestedType(DataType target, DataType source, boolean upgradeOnly) {
+        if (Objects.equals(target, source)) {
+            return true;
+        }
+        if (target instanceof AggStateType && source instanceof AggStateType) {
+            return ((AggStateType) target).canReadStoredStateFrom((AggStateType) source, upgradeOnly, false);
+        }
+        if (target instanceof ArrayType && source instanceof ArrayType) {
+            return canReuseNestedType(((ArrayType) target).getItemType(),
+                    ((ArrayType) source).getItemType(), upgradeOnly);
+        }
+        if (target instanceof MapType && source instanceof MapType) {
+            MapType targetMap = (MapType) target;
+            MapType sourceMap = (MapType) source;
+            return canReuseNestedType(targetMap.getKeyType(), sourceMap.getKeyType(), upgradeOnly)
+                    && canReuseNestedType(targetMap.getValueType(), sourceMap.getValueType(), upgradeOnly);
+        }
+        if (target instanceof StructType && source instanceof StructType) {
+            List<StructField> targetFields = ((StructType) target).getFields();
+            List<StructField> sourceFields = ((StructType) source).getFields();
+            if (targetFields.size() != sourceFields.size()) {
+                return false;
+            }
+            for (int i = 0; i < targetFields.size(); ++i) {
+                StructField left = targetFields.get(i);
+                StructField right = sourceFields.get(i);
+                if (!left.getName().equals(right.getName()) || left.isNullable() != right.isNullable()
+                        || !canReuseNestedType(left.getDataType(), right.getDataType(), upgradeOnly)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+
     @Override
     public Type toCatalogDataType() {
         List<Type> types = subTypes.stream().map(DataType::toCatalogDataType).collect(Collectors.toList());
         return new org.apache.doris.catalog.AggStateType(functionName, returnNullable, types, subTypeNullables,
-                resultTypeInferredFromLegacy || resultType == null ? null : resultType.toCatalogDataType());
+                resultTypeInferredFromLegacy || resultType == null ? null : resultType.toCatalogDataType(),
+                beExecVersion);
     }
 
     @Override
@@ -199,7 +345,7 @@ public class AggStateType extends DataType {
         return new AggStateType(functionName,
                 subTypes.stream().map(DataType::conversion).collect(Collectors.toList()),
                 subTypeNullables, returnNullable,
-                resultType == null ? null : resultType.conversion(), resultTypeInferredFromLegacy);
+                resultType == null ? null : resultType.conversion(), resultTypeInferredFromLegacy, beExecVersion);
     }
 
     @Override
@@ -219,7 +365,9 @@ public class AggStateType extends DataType {
         }
 
         AggStateType rhs = (AggStateType) o;
-        return returnNullable == rhs.returnNullable
+        // Keep codec differences visible so the sink retains its target conversion.
+        return beExecVersion == rhs.beExecVersion
+                && returnNullable == rhs.returnNullable
                 && Objects.equals(resultType, rhs.resultType)
                 && functionName.equals(rhs.functionName)
                 && subTypes.equals(rhs.subTypes)
@@ -228,7 +376,8 @@ public class AggStateType extends DataType {
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), subTypes, subTypeNullables, functionName, resultType, returnNullable);
+        return Objects.hash(super.hashCode(), subTypes, subTypeNullables, functionName,
+                resultType, returnNullable, beExecVersion);
     }
 
     @Override
