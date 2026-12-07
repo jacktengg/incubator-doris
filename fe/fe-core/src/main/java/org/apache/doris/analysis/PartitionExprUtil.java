@@ -118,6 +118,7 @@ public class PartitionExprUtil {
     private static LocalDateTime getRangeEnd(LocalDateTime beginTime, FunctionIntervalInfo intervalInfo) {
         String timeUnit = intervalInfo.timeUnit;
         long interval = intervalInfo.interval;
+        LocalDateTime endTime;
         switch (timeUnit) {
             case "year":
                 return beginTime.plusYears(interval);
@@ -126,19 +127,30 @@ public class PartitionExprUtil {
             case "month":
                 return beginTime.plusMonths(interval);
             case "week":
-                return beginTime.plusDays(interval * 7);
-            case "day":
-                return beginTime.plusDays(interval);
-            case "hour":
-                return beginTime.plusHours(interval);
-            case "minute":
-                return beginTime.plusMinutes(interval);
-            case "second":
-                return beginTime.plusSeconds(interval);
-            default:
+                endTime = beginTime.plusDays(interval * 7);
                 break;
+            case "day":
+                endTime = beginTime.plusDays(interval);
+                break;
+            case "hour":
+                endTime = beginTime.plusHours(interval);
+                break;
+            case "minute":
+                endTime = beginTime.plusMinutes(interval);
+                break;
+            case "second":
+                endTime = beginTime.plusSeconds(interval);
+                break;
+            default:
+                return null;
         }
-        return null;
+        // Doris year zero is not leap. Java counts Feb 29 even when the result is after it:
+        // Feb 27 + one week must end on Mar 6, not Mar 5.
+        LocalDateTime skippedDay = LocalDateTime.of(0, 2, 29, 0, 0);
+        if (beginTime.isBefore(skippedDay) && !endTime.isBefore(skippedDay)) {
+            endTime = endTime.plusDays(1);
+        }
+        return endTime;
     }
 
     /** Separates metadata reuse from DDL and preserves the expected RANGE bounds until result lookup. */
@@ -302,13 +314,6 @@ public class PartitionExprUtil {
                     rangeStart = beginLocalDateTime.minusDays((((DateLiteral) beginDateTime).daynr() + 5) % 7);
                 }
                 LocalDateTime endLocalDateTime = getRangeEnd(rangeStart, intervalInfo);
-                // Java treats year zero as leap; Doris does not. Correct only the new UTC
-                // TIMESTAMPTZ calculation, without changing other automatic partition types.
-                LocalDateTime skippedDay = LocalDateTime.of(0, 2, 29, 0, 0);
-                if (timestampTzRange && rangeStart.isBefore(skippedDay) && !endLocalDateTime.isBefore(skippedDay)
-                        && !List.of("year", "quarter", "month").contains(intervalInfo.timeUnit)) {
-                    endLocalDateTime = endLocalDateTime.plusDays(1);
-                }
                 LiteralExpr endDateTime = beginDateTime instanceof DateLiteral
                         ? new DateLiteral(endLocalDateTime, beginDateTime.getType())
                         : new TimeStampNsLiteral(endLocalDateTime);
@@ -504,20 +509,14 @@ public class PartitionExprUtil {
 
     private static PartitionValue getPartitionFromDate(Type partitionColumnType, LiteralExpr dateLiteral)
             throws AnalysisException {
-        if (partitionColumnType.isTimeStampTz()) {
-            // Only upper-domain overflow is MAXVALUE; an invalid date must not create
-            // an unbounded TIMESTAMPTZ partition.
-            if (dateLiteral.compareLiteral(new DateLiteral(partitionColumnType, true)) > 0) {
-                return PartitionValue.MAX_VALUE;
-            }
-            dateLiteral.checkValueValid();
-        } else {
-            try {
-                dateLiteral.checkValueValid();
-            } catch (AnalysisException e) {
-                return PartitionValue.MAX_VALUE;
-            }
+        LiteralExpr maximum = partitionColumnType.isTimeStampNs()
+                ? new TimeStampNsLiteral(true) : new DateLiteral(partitionColumnType, true);
+        // Only an upper-domain overflow means MAXVALUE. An invalid intermediate date
+        // such as year-zero Feb 29 must never turn a daily partition into an unbounded range.
+        if (dateLiteral.compareLiteral(maximum) > 0) {
+            return PartitionValue.MAX_VALUE;
         }
+        dateLiteral.checkValueValid();
 
         if (isMinimumTimeStampNs(dateLiteral) || partitionColumnType.isTimeStampTz()) {
             return new PartitionValue(dateLiteral.getStringValue());

@@ -32,14 +32,25 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.util.AutoBucketCalculator;
+import org.apache.doris.nereids.load.NereidsStreamLoadPlanner;
+import org.apache.doris.nereids.load.NereidsStreamLoadTask;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionOp;
+import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecutor;
+import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.planner.OlapTableSink;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.thrift.TCreatePartitionRequest;
 import org.apache.doris.thrift.TCreatePartitionResult;
+import org.apache.doris.thrift.TFileCompressType;
+import org.apache.doris.thrift.TFileFormatType;
+import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TNullableStringLiteral;
+import org.apache.doris.thrift.TOlapTablePartitionParam;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TStreamLoadPutRequest;
+import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.Range;
@@ -120,6 +131,62 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
             request.addToOriginalPartitionValues(List.of(new TNullableStringLiteral().setValue(value)));
         }
         return request;
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2})
+    void namedInsertTargetsDisableAutomaticExpansion(int target) throws Exception {
+        OlapTable table = create("named_target_" + target, "RANGE (date_trunc(ts, 'day')) "
+                + "(PARTITION other_jan5 VALUES [('2024-01-05 00:00:00+00:00'), "
+                + "('2024-01-06 00:00:00+00:00')))");
+        alterTableSync("ALTER TABLE tz_auto." + table.getName() + " ADD TEMPORARY PARTITION staging_jan4 "
+                + "VALUES [('2024-01-04 00:00:00+00:00'), ('2024-01-05 00:00:00+00:00'))");
+        String[] targets = {"", " PARTITION(other_jan5)", " TEMPORARY PARTITION(staging_jan4)"};
+        AbstractInsertExecutor executor = PlanChecker.from(connectContext).getInsertExecutor(
+                "INSERT INTO tz_auto." + table.getName() + targets[target]
+                        + " VALUES (1, '2024-01-05 12:00:00+00:00')");
+        OlapTableSink sink = (OlapTableSink) executor.getCoordinator().getFragments().get(0).getSink();
+        Assertions.assertEquals(target == 0, sink.getOlapTablePartitionParam().isEnableAutomaticPartition());
+        if (target != 0) {
+            Assertions.assertEquals(1, sink.getOlapTablePartitionParam().getPartitionsSize());
+            Assertions.assertEquals(table.getPartition(target == 1 ? "other_jan5" : "staging_jan4",
+                    target == 2).getId(), sink.getOlapTablePartitionParam().getPartitions().get(0).getId());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2})
+    void namedLoadTargetsDisableExpansionButWherePruningDoesNot(int target) throws Exception {
+        OlapTable table = create("load_target_" + target, "RANGE (date_trunc(ts, 'day')) "
+                + "(PARTITION other_jan5 VALUES [('2024-01-05 00:00:00+00:00'), "
+                + "('2024-01-06 00:00:00+00:00')), PARTITION other_jan6 VALUES "
+                + "[('2024-01-06 00:00:00+00:00'), ('2024-01-07 00:00:00+00:00')))");
+        alterTableSync("ALTER TABLE tz_auto." + table.getName() + " ADD TEMPORARY PARTITION staging_jan4 "
+                + "VALUES [('2024-01-04 00:00:00+00:00'), ('2024-01-05 00:00:00+00:00'))");
+        TUniqueId id = new TUniqueId(1, target + 1);
+        TStreamLoadPutRequest request = new TStreamLoadPutRequest().setLoadId(id).setTxnId(3)
+                .setFileType(TFileType.FILE_STREAM).setFormatType(TFileFormatType.FORMAT_CSV_PLAIN)
+                .setCompressType(TFileCompressType.UNKNOWN);
+        if (target == 0) {
+            request.setWhere("ts >= cast('2024-01-05 00:00:00+00:00' as TIMESTAMPTZ(6)) "
+                    + "and ts < cast('2024-01-06 00:00:00+00:00' as TIMESTAMPTZ(6))");
+        } else {
+            request.setPartitions(target == 1 ? "other_jan5" : "staging_jan4").setIsTempPartition(target == 2);
+        }
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("tz_auto");
+        connectContext.setStatementContext(null);
+        table.readLock();
+        try {
+            TOlapTablePartitionParam partition = new NereidsStreamLoadPlanner(db, table,
+                    NereidsStreamLoadTask.fromTStreamLoadPutRequest(request)).plan(id)
+                    .getFragment().getOutputSink().getOlapTableSink().getPartition();
+            Assertions.assertEquals(target == 0, partition.isEnableAutomaticPartition());
+            Assertions.assertEquals(1, partition.getPartitionsSize());
+            Assertions.assertEquals(table.getPartition(target == 2 ? "staging_jan4" : "other_jan5",
+                    target == 2).getId(), partition.getPartitions().get(0).getId());
+        } finally {
+            table.readUnlock();
+        }
     }
 
     @ParameterizedTest

@@ -267,10 +267,11 @@ private:
     std::vector<uint32_t> _tablet_indexes;
     std::vector<int64_t> _tablet_ids;
     std::vector<uint32_t> _missing_map; // indice of missing values in partition_col
-    // Avoid adding the same partition metadata from successive automatic-create responses.
+    // Retain learned formal IDs even after overwrite replaces their routing entries. A later
+    // create response can still return the old ID and must not restore its formal tablets.
     std::set<int64_t> _known_partition_ids;
-    // for auto detect overwrite partition
-    std::set<int64_t> _new_partition_ids; // if contains, not to replace it again.
+    // Direct formal targets (group-owned or legacy FE responses) and temporary replacements.
+    std::set<int64_t> _overwrite_target_partition_ids;
 };
 
 } // namespace doris
