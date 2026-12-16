@@ -123,6 +123,9 @@ public:
     }
     // Whether the inline UInt64 count path can replace this aggregate function.
     bool is_simple_count() const;
+    bool supports_large_batch_single_place() const {
+        return _function->supports_large_batch_single_place();
+    }
     void merge(AggregateDataPtr place, ConstAggregateDataPtr rhs, Arena& arena) const {
         _function->merge(place, rhs, arena);
     }
