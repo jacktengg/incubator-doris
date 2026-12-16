@@ -66,3 +66,15 @@ b	1
 0	32768
 1	32768
 
+-- !const_empty --
+0
+
+-- !const_filtered --
+64513
+
+-- !const_exchange --
+65537
+
+-- !const_outer --
+75545
+

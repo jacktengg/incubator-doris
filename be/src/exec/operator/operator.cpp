@@ -400,7 +400,19 @@ Status OperatorXBase::do_projections(RuntimeState* state, Block* origin_block,
                         column_ptr->size(), rows,
                         local_state->_projections[i]->root()->debug_string());
             }
-            column_ptr = column_ptr->convert_to_full_column_if_const();
+            // For SELECT count(*) FROM t, unnest(t.a) u(x), the FE projects
+            // TINYINT 1. A 1.6M-row block needs only one value and a logical
+            // length: the immediate, argument-free COUNT only reads block->rows().
+            // configure_large_block_output has already checked the literal type
+            // and ruled out intermediate projections. Keep normal materialization
+            // for slot references and for outputs that need a nullable wrapper.
+            const bool keep_count_literal =
+                    _large_block_output == LargeBlockInput::ROW_COUNT_ONLY &&
+                    local_state->_projections[i]->root()->is_literal() &&
+                    !is_column_nullable(*mutable_columns[i]);
+            if (!keep_count_literal) {
+                column_ptr = column_ptr->convert_to_full_column_if_const();
+            }
             if (is_column_nullable(*mutable_columns[i]) && !is_column_nullable(*column_ptr)) {
                 column_ptr = make_nullable(column_ptr, false);
             }

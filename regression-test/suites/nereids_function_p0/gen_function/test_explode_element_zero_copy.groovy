@@ -85,4 +85,25 @@ suite("test_explode_element_zero_copy", "unnest") {
         SELECT /*+ SET_VAR(batch_size=1024) */ x % 2, count(*)
         FROM tf_element_zero_copy t, unnest(t.a) u(x) WHERE id = 7 GROUP BY x % 2
     """
+
+    // COUNT(*) projects a constant after expansion. Empty output must stay
+    // empty, and filtered or outer expansion must use the actual output length.
+    qt_const_empty """
+        SELECT /*+ SET_VAR(agg_phase=2) */ count(*)
+        FROM tf_element_zero_copy t, unnest(t.a) u(x) WHERE id IN (2, 3)
+    """
+    qt_const_filtered """
+        SELECT /*+ SET_VAR(agg_phase=2, batch_size=1024) */ count(*)
+        FROM tf_element_zero_copy t, unnest(t.a) u(x) WHERE id = 7 AND x >= 1023
+    """
+    // A one-phase COUNT receives data through an exchange. Keep the normal
+    // materialized, batch-sized output on that pipeline edge.
+    qt_const_exchange """
+        SELECT /*+ SET_VAR(agg_phase=1, batch_size=1024) */ count(*)
+        FROM tf_element_zero_copy t, unnest(t.a) u(x) WHERE id = 7
+    """
+    qt_const_outer """
+        SELECT /*+ SET_VAR(agg_phase=2, batch_size=1024) */ count(*)
+        FROM tf_element_zero_copy t LATERAL VIEW explode_outer(t.a) u AS x
+    """
 }
