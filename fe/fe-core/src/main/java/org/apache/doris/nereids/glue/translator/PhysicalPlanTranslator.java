@@ -98,7 +98,9 @@ import org.apache.doris.nereids.trees.expressions.functions.NoneMovableFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
+import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScalarFunction;
+import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.AggMode;
 import org.apache.doris.nereids.trees.plans.AggPhase;
@@ -1231,7 +1233,12 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             context.setRelationPushAggOp(tvf.getRelationId(), TPushAggOp.COUNT);
             context.setRelationPushCountArgumentExprIds(tvf.getRelationId(), ImmutableList.of());
         });
-        PlanFragment inputPlanFragment = aggregate.child(0).accept(this, context);
+        PlanFragment inputPlanFragment;
+        if (canSkipExplodeCountProjection(aggregate)) {
+            inputPlanFragment = translateProject((PhysicalProject<?>) aggregate.child(0), context, true);
+        } else {
+            inputPlanFragment = aggregate.child(0).accept(this, context);
+        }
         List<List<Expr>> distributeExprLists = getDistributeExprs(aggregate.child(0));
 
         List<Expression> groupByExpressions = aggregate.getGroupByExpressions();
@@ -1334,6 +1341,37 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return inputPlanFragment;
     }
 
+    private static boolean isUngroupedRowCount(PhysicalHashAggregate<?> aggregate) {
+        Set<AggregateFunction> functions = aggregate.getAggregateFunctions();
+        AggregateFunction function = functions.size() == 1 ? functions.iterator().next() : null;
+        return aggregate.getGroupByExpressions().isEmpty() && function instanceof Count
+                && ((Count) function).isCountStar() && !function.isDistinct()
+                && !aggregate.getAggregateParam().aggMode.consumeAggregateBuffer;
+    }
+
+    private static boolean canSkipExplodeCountProjection(PhysicalHashAggregate<?> aggregate) {
+        // Match the direct edge only. With Count -> Exchange -> Project(1) -> Generate,
+        // removing the literal could send the entire element column across the network.
+        Plan child = aggregate.child(0);
+        if (!(child instanceof PhysicalProject) || !(child.child(0) instanceof PhysicalGenerate)) {
+            return false;
+        }
+        PhysicalProject<?> project = (PhysicalProject<?>) child;
+        PhysicalGenerate<?> generate = (PhysicalGenerate<?>) project.child();
+        if (project.hasMultiLayerProjection() || project.getProjects().size() != 1
+                || !generate.getConjuncts().isEmpty() || generate.getGenerators().size() != 1) {
+            return false;
+        }
+
+        // Column pruning uses a TINYINT literal when the parent needs no slots. Do not
+        // skip arbitrary expressions: even an unused expression may need to raise an error.
+        NamedExpression output = project.getProjects().get(0);
+        Expression generator = generate.getGenerators().get(0);
+        return output instanceof Alias && output.child(0) instanceof TinyIntLiteral
+                && generator instanceof Explode && generator.arity() == 1
+                && generator.child(0).getDataType().isArrayType() && isUngroupedRowCount(aggregate);
+    }
+
     /** Match only row-count aggregates over an unfiltered external file TVF. */
     static Optional<PhysicalTVFRelation> countPushDownFileTvf(
             PhysicalHashAggregate<? extends Plan> aggregate, SessionVariable sessionVariable) {
@@ -1350,16 +1388,9 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         }
         Plan tvfChild = child instanceof PhysicalProject && child.child(0) instanceof PhysicalTVFRelation
                 ? child.child(0) : child;
-        Set<AggregateFunction> aggregateFunctions = aggregate.getAggregateFunctions();
-        AggregateFunction aggregateFunction = aggregateFunctions.size() == 1
-                ? aggregateFunctions.iterator().next() : null;
         if (tvfChild instanceof PhysicalTVFRelation
                 && isCountPushDownFileTvf(((PhysicalTVFRelation) tvfChild).getFunction().getCatalogFunction())
-                && aggregate.getGroupByExpressions().isEmpty()
-                && aggregateFunction instanceof Count
-                && ((Count) aggregateFunction).isCountStar()
-                && !aggregateFunction.isDistinct()
-                && !aggregate.getAggregateParam().aggMode.consumeAggregateBuffer
+                && isUngroupedRowCount(aggregate)
                 && sessionVariable.enablePushDownNoGroupAgg()
                 && sessionVariable.isEnableCountPushDownForExternalTable()) {
             return Optional.of((PhysicalTVFRelation) tvfChild);
@@ -2248,6 +2279,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
 
     @Override
     public PlanFragment visitPhysicalProject(PhysicalProject<? extends Plan> project, PlanTranslatorContext context) {
+        return translateProject(project, context, false);
+    }
+
+    private PlanFragment translateProject(PhysicalProject<?> project, PlanTranslatorContext context,
+            boolean skipExplodeCountProjection) {
         if (project.child(0) instanceof AbstractPhysicalJoin) {
             ((AbstractPhysicalJoin<?, ?>) project.child(0)).setShouldTranslateOutput(false);
         }
@@ -2271,7 +2307,16 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         if (!(inputFragment instanceof MultiCastPlanFragment) && inputPlanNode instanceof TableFunctionNode) {
             // createSlotDesc updates the ExprId mapping. Translate every projection layer,
             // including common expressions, only after the retained slots have their new IDs.
-            pruneTableFunctionChildSlots((TableFunctionNode) inputPlanNode, project, context);
+            TableFunctionNode tableFunction = (TableFunctionNode) inputPlanNode;
+            pruneTableFunctionChildSlots(tableFunction, project, context);
+            if (skipExplodeCountProjection) {
+                // For EXPLODE([7, NULL]), the compact row already contains x with two
+                // positions. COUNT(*) reads the block size, so it needs neither the value
+                // of x nor a second tuple holding [1, 1]. Keep the child pruning above:
+                // dropping the entire Project earlier would also retain the input array.
+                tableFunction.setOutputSlotIds(ImmutableList.of());
+                return inputFragment;
+            }
         }
 
         List<Expr> projectionExprs = null;

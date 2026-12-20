@@ -849,6 +849,37 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
     }
 
     @Test
+    public void testExplodeCountProjection() throws Exception {
+        createTable("create table test_db.tf_count_projection(id int, a array<int>) "
+                + "duplicate key(id) distributed by hash(id) buckets 1 properties('replication_num' = '1')");
+        String from = " from test_db.tf_count_projection t, unnest(t.a) u(x)";
+        int oldPhase = connectContext.getSessionVariable().aggPhase;
+        try {
+            // The update phase consumes the generated block directly. The BE must see
+            // one tuple for x, no repeated input array and no projected output tuple.
+            connectContext.getSessionVariable().setAggPhase(2);
+            TPlanNode direct = getTableFunctionNode(getSQLPlanner("select count(*)" + from))
+                    .treeToThrift().getNodes().get(0);
+            Assertions.assertFalse(direct.isSetProjections());
+            Assertions.assertFalse(direct.isSetOutputTupleId());
+            Assertions.assertEquals(1, direct.getRowTuplesSize());
+            Assertions.assertTrue(direct.table_function_node.isSetChildSlotIds());
+            Assertions.assertTrue(direct.table_function_node.getChildSlotIds().isEmpty());
+            Assertions.assertEquals(0, direct.table_function_node.getOutputSlotIdsSize());
+
+            // A client must see the literal, not x. An exchange must send the narrow
+            // literal instead of the array elements to a single-phase count.
+            Assertions.assertTrue(getTableFunctionNode(getSQLPlanner("select 1" + from))
+                    .treeToThrift().getNodes().get(0).isSetProjections());
+            connectContext.getSessionVariable().setAggPhase(1);
+            Assertions.assertTrue(getTableFunctionNode(getSQLPlanner("select count(*)" + from))
+                    .treeToThrift().getNodes().get(0).isSetProjections());
+        } finally {
+            connectContext.getSessionVariable().setAggPhase(oldPhase);
+        }
+    }
+
+    @Test
     public void testTableFunctionCteProjectionOwnership() throws Exception {
         createTable("create table test_db.tf_cte(id int, n int) "
                 + "duplicate key(id) distributed by hash(id) buckets 1 properties('replication_num' = '1')");

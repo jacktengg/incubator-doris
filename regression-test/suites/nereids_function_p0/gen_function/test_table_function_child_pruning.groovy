@@ -35,9 +35,19 @@ suite("test_table_function_child_pruning", "unnest") {
     qt_generated_only """
         SELECT count(x) FROM tf_child_pruning t, unnest(t.arr) u(x) WHERE t.id > 100
     """
-    qt_count_star """
-        SELECT count(*) FROM tf_child_pruning t, unnest(t.arr) u(x) WHERE t.id > 100
+    // Use a local update phase directly above UNNEST. Its input already has one
+    // position per element, including NULL. The result alone would still be five
+    // if the table function unnecessarily projected a TINYINT 1 for each position.
+    def countRows = """
+        SELECT /*+ SET_VAR(agg_phase=2) */ count(*)
+        FROM tf_child_pruning t, unnest(t.arr) u(x) WHERE t.id > 100
     """
+    explain {
+        sql "verbose ${countRows}"
+        contains("VTABLE FUNCTION NODE")
+        notContains("final projections: 1")
+    }
+    qt_count_star countRows
     qt_child_only """
         SELECT sum(k) FROM tf_child_pruning t, unnest(t.arr) u(x) WHERE t.id > 100
     """
