@@ -27,6 +27,7 @@
 #include "common/cast_set.h"
 #include "core/assert_cast.h"
 #include "core/column/column.h"
+#include "core/data_type/data_type_streamvbyte.h"
 #include "core/types.h"
 
 namespace doris {
@@ -55,10 +56,8 @@ char* DataTypeFixedLengthObject::serialize(const IColumn& column, char* buf,
             memcpy(buf, origin_data, mem_size);
             return buf + mem_size;
         } else {
-            // Throw exception if mem_size is large than UINT32_MAX
-            auto encode_size = streamvbyte_encode(reinterpret_cast<const uint32_t*>(origin_data),
-                                                  cast_set<UInt32>(upper_int32(mem_size)),
-                                                  (uint8_t*)(buf + sizeof(size_t)));
+            const auto encode_size = encode_streamvbyte(
+                    origin_data, mem_size, reinterpret_cast<uint8_t*>(buf + sizeof(size_t)));
             unaligned_store<size_t>(buf, encode_size);
             buf += sizeof(size_t);
             return buf + encode_size;

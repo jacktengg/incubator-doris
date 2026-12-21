@@ -39,6 +39,7 @@
 #include "core/column/column_nullable.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_nothing.h"
+#include "core/data_type/data_type_streamvbyte.h"
 #include "core/field.h"
 #include "core/string_buffer.hpp"
 #include "core/types.h"
@@ -92,10 +93,9 @@ char* DataTypeNullable::serialize(const IColumn& column, char* buf, int be_exec_
         memcpy(buf, col.get_null_map_data().data(), mem_size);
         buf += mem_size;
     } else {
-        // Throw exception if mem_size is large than UINT32_MAX
-        auto encode_size = streamvbyte_encode(
-                reinterpret_cast<const uint32_t*>(col.get_null_map_data().data()),
-                cast_set<UInt32>(upper_int32(mem_size)), (uint8_t*)(buf + sizeof(size_t)));
+        const auto encode_size =
+                encode_streamvbyte(col.get_null_map_data().data(), mem_size,
+                                   reinterpret_cast<uint8_t*>(buf + sizeof(size_t)));
         unaligned_store<size_t>(buf, encode_size);
         buf += (sizeof(size_t) + encode_size);
     }

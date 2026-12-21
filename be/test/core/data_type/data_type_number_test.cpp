@@ -24,23 +24,30 @@
 #include <streamvbyte.h>
 
 #include <cstddef>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <type_traits>
+#include <vector>
 
 #include "agent/be_exec_version_manager.h"
 #include "core/assert_cast.h"
 #include "core/column/column.h"
+#include "core/column/column_fixed_length_object.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/common_data_type_serder_test.h"
 #include "core/data_type/common_data_type_test.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_fixed_length_object.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/types.h"
 #include "core/value/large_int_value.h"
 #include "storage/olap_common.h"
 #include "testutil/test_util.h"
+#include "util/unaligned.h"
 
 namespace doris {
 static std::string test_data_dir;
@@ -223,6 +230,68 @@ TEST_F(DataTypeNumberTest, get_field) {
         expr_node.float_literal.value = value;
         EXPECT_EQ(dt_float32.get_field(expr_node), Field::create_field<TYPE_FLOAT>(value));
     }
+}
+
+TEST(StreamVByteSerializationTest, IgnoresRemovedRows) {
+    const int version = BeExecVersionManager::get_newest_version();
+    auto check = [&](const IDataType& type, IColumn& column, const auto& data, size_t rows,
+                     size_t extra_header = 0) {
+        SCOPED_TRACE(type.get_name() + " rows=" + std::to_string(rows));
+        // Shrinking leaves known nonzero bytes just past the last row.
+        const size_t original_rows = column.size();
+        column.resize(rows);
+        const size_t elements = data.size();
+        const size_t bytes = elements * sizeof(data[0]);
+        std::vector<uint32_t> padded((bytes + 3) / 4, 0);
+        memcpy(padded.data(), data.data(), bytes);
+        const auto words = cast_set<uint32_t>(padded.size());
+        std::vector<uint8_t> expected(streamvbyte_max_compressedbytes(words));
+        const auto size = streamvbyte_encode(padded.data(), words, expected.data());
+
+        std::string buf(type.get_uncompressed_serialized_bytes(column, version), '\0');
+        const auto* end = type.serialize(column, buf.data(), version);
+        const auto* length = buf.data() + sizeof(bool) + 2 * sizeof(size_t) + extra_header;
+        EXPECT_EQ(unaligned_load<size_t>(length), size);
+        EXPECT_EQ(memcmp(length + sizeof(size_t), expected.data(), size), 0);
+
+        auto decoded = type.create_column();
+        EXPECT_EQ(type.deserialize(buf.data(), &decoded, version), end);
+        ASSERT_EQ(decoded->size(), rows);
+        for (size_t i = 0; i < rows; ++i) {
+            EXPECT_EQ(decoded->get_data_at(i), column.get_data_at(i));
+        }
+
+        // Serialization must not zero the source column's spare capacity in place.
+        column.resize(original_rows);
+        EXPECT_EQ(data[elements], 1);
+    };
+
+    // Cover every position in a group of four uint32_t values, including aligned sizes.
+    auto tiny = ColumnInt8::create();
+    tiny->insert_many_vals(0, SERIALIZED_MEM_SIZE_LIMIT + 1);
+    tiny->insert_many_vals(1, 16);
+    for (size_t i = 1; i <= 16; ++i) {
+        check(DataTypeInt8(), *tiny, tiny->get_data(), SERIALIZED_MEM_SIZE_LIMIT + i);
+    }
+
+    auto flags = ColumnUInt8::create();
+    flags->insert_many_vals(0, 256);
+    flags->insert_many_vals(1, 20);
+    check(DataTypeUInt8(), *flags, flags->get_data(), 273);
+
+    auto small = ColumnInt16::create();
+    small->insert_many_vals(1, 130);
+    check(DataTypeInt16(), *small, small->get_data(), 129);
+
+    DataTypeNullable nullable(std::make_shared<DataTypeInt32>());
+    auto col = nullable.create_column();
+    col->insert_many_defaults(260);
+    check(nullable, *col, assert_cast<ColumnNullable&>(*col).get_null_map_data(), 257);
+
+    auto fixed = ColumnFixedLengthObject::create(2);
+    fixed->resize(130);
+    memset(fixed->get_data().data(), 1, fixed->get_data().size());
+    check(DataTypeFixedLengthObject(), *fixed, fixed->get_data(), 129, sizeof(size_t));
 }
 
 TEST_F(DataTypeNumberTest, ser_deser) {
