@@ -63,6 +63,7 @@
 #include "core/types.h"
 #include "cpp/sync_point.h"
 #include "exprs/expr_zonemap_filter.h"
+#include "exprs/filter_cse.h"
 #include "exprs/function/array/function_array_index.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
@@ -2533,6 +2534,7 @@ Status SegmentIterator::_vec_init_lazy_materialization() {
 
     // Step2: extract columns that can execute expr context
     if (!_common_expr_ctxs_push_down.empty()) {
+        FilterCse::prepare(_common_expr_ctxs_push_down);
         for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
             const auto& root = expr_ctx->root();
             // TopN filters and runtime filters are attached to the scan on BE after the FE
@@ -3517,14 +3519,9 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     // selected row count instead of Block::rows(), which is derived from the first column.
     IColumn::Filter filter(selected_size, 1);
     bool can_filter_all = false;
-    auto* __restrict filter_data = filter.data();
-    for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
-        RETURN_IF_ERROR(expr_ctx->execute_filter(block, filter_data, selected_size, false,
-                                                 &can_filter_all));
-        if (can_filter_all) {
-            break;
-        }
-    }
+    FilterCse::VirtualColumns virtual_columns;
+    RETURN_IF_ERROR(FilterCse::execute(_common_expr_ctxs_push_down, block, selected_size, false,
+                                       filter, &can_filter_all, &virtual_columns));
 
     std::vector<uint32_t> materialized_block_ordinals;
     materialized_block_ordinals.reserve(_predicate_ordinals.size() + _common_expr_ordinals.size());
@@ -3535,6 +3532,13 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     }
     materialized_block_ordinals.insert(materialized_block_ordinals.end(),
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
+    for (auto& [cid, column] : virtual_columns) {
+        if (check_and_get_column<ColumnNothing>(block->get_by_position(cid).column.get())) {
+            block->replace_by_position(cid, column->convert_to_full_column_if_const());
+            column.reset();
+            materialized_block_ordinals.push_back(cid);
+        }
+    }
     RETURN_IF_CATCH_EXCEPTION(
             Block::filter_block_internal(block, materialized_block_ordinals, filter));
 

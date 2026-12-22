@@ -33,6 +33,7 @@
 #include "core/column/column.h"
 #include "core/column/column_const.h"
 #include "exec/common/util.hpp"
+#include "exprs/filter_cse.h"
 #include "exprs/function_context.h"
 #include "exprs/lambda_function/lambda_execution_context.h"
 #include "exprs/vexpr.h"
@@ -351,16 +352,12 @@ Status VExprContext::execute_conjuncts(const VExprContextSPtrs& ctxs,
                                        bool accept_null, const Block* block,
                                        IColumn::Filter* result_filter, bool* can_filter_all) {
     size_t rows = block->rows();
-    DCHECK_EQ(result_filter->size(), rows);
-    *can_filter_all = false;
-    auto* __restrict result_filter_data = result_filter->data();
-    for (const auto& ctx : ctxs) {
-        RETURN_IF_ERROR(
-                ctx->execute_filter(block, result_filter_data, rows, accept_null, can_filter_all));
-        if (*can_filter_all) {
-            return Status::OK();
-        }
+    RETURN_IF_ERROR(
+            FilterCse::execute(ctxs, block, rows, accept_null, *result_filter, can_filter_all));
+    if (*can_filter_all) {
+        return Status::OK();
     }
+    auto* __restrict result_filter_data = result_filter->data();
     if (filters != nullptr) {
         for (auto* filter : *filters) {
             auto* __restrict filter_data = filter->data();

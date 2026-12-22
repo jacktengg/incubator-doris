@@ -95,6 +95,7 @@
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/pipeline.h"
 #include "exec/pipeline/shared_state.h"
+#include "exprs/filter_cse.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/runtime_profile.h"
@@ -625,6 +626,7 @@ Status PipelineXLocalState<SharedStateArg>::open(RuntimeState* state) {
     for (size_t i = 0; i < _conjuncts.size(); i++) {
         RETURN_IF_ERROR(_parent->_conjuncts[i]->clone(state, _conjuncts[i]));
     }
+    FilterCse::prepare(_conjuncts);
     if (_parent->has_projection()) {
         const auto& projection = *_parent->_projection;
         _projections.resize(projection.projections.size());

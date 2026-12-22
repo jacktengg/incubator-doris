@@ -46,6 +46,7 @@
 #include "core/value/timestamptz_value.h"
 #include "exec/common/util.hpp"
 #include "exec/pipeline/pipeline_task.h"
+#include "exprs/filter_cse.h"
 #include "exprs/short_circuit_evaluation_expr.h"
 #include "exprs/varray_literal.h"
 #include "exprs/vcase_expr.h"
@@ -1097,6 +1098,11 @@ size_t VExpr::estimate_memory(const size_t rows) {
 
 Status VExpr::execute_column(VExprContext* context, const Block* block, const Selector* selector,
                              size_t count, ColumnPtr& result_column) const {
+    auto* batch = context ? context->_filter_cse : nullptr;
+    auto* entry = batch ? batch->find(this, block, selector, count) : nullptr;
+    if (entry && entry->lookup(selector, count, result_column)) {
+        return Status::OK();
+    }
     RETURN_IF_ERROR(execute_column_impl(context, block, selector, count, result_column));
     if (result_column->size() != count) {
         return Status::InternalError("Expr {} return column size {} not equal to expected size {}",
@@ -1117,6 +1123,9 @@ Status VExpr::execute_column(VExprContext* context, const Block* block, const Se
                         result_type->get_name(), result_column->get_name());
             }
         }
+    }
+    if (entry) {
+        entry->store(selector, result_column, batch->rows());
     }
     return Status::OK();
 }

@@ -45,6 +45,8 @@
 #include "storage/segment/column_iterator_options.h"
 
 namespace doris {
+class FilterCse;
+struct FilterCsePlan;
 class PathInData;
 class RowDescriptor;
 class ReadSchema;
@@ -402,6 +404,11 @@ private:
     static void _reset_memory_usage(const VExprContextSPtrs& contexts);
 
     friend class VExpr;
+    friend class FilterCse;
+
+    // A clone can belong to a different predicate group. Prepare its plan separately.
+    std::shared_ptr<const FilterCsePlan> _filter_cse_plan;
+    FilterCse* _filter_cse = nullptr;
 
     /// The expr tree this context is for.
     VExprSPtr _root;

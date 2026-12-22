@@ -27,6 +27,7 @@
 #include "core/column/column_nothing.h"
 #include "exec/operator/scan_operator.h"
 #include "exec/scan/scan_node.h"
+#include "exprs/filter_cse.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_profile.h"
@@ -64,6 +65,7 @@ Status Scanner::init(RuntimeState* state, const VExprContextSPtrs& conjuncts) {
         for (size_t i = 0; i != conjuncts.size(); ++i) {
             RETURN_IF_ERROR(conjuncts[i]->clone(state, _conjuncts[i]));
         }
+        FilterCse::prepare(_conjuncts);
     }
 
     const auto& projections = _local_state->_projections;
@@ -302,6 +304,7 @@ Status Scanner::try_append_late_arrival_runtime_filter() {
     // avoid conjunct destroy in used by storage layer
     _conjuncts.clear();
     RETURN_IF_ERROR(_local_state->clone_conjunct_ctxs(_conjuncts));
+    FilterCse::prepare(_conjuncts);
     _applied_rf_num = arrived_rf_num;
     return Status::OK();
 }
